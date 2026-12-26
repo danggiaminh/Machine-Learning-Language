@@ -1,0 +1,269 @@
+# mll — Machine Learning Language
+
+mll là ngôn ngữ dành cho huấn luyện và suy luận mô hình. Compiler viết bằng Rust. Kernel viết bằng C theo kiểu destination-passing: kernel không cấp phát bộ nhớ, và kiểm tham số trước khi ghi byte đầu tiên.
+
+Dự án đang trong giai đoạn phát triển.
+
+## Ví dụ
+
+Cần cài OpenBLAS theo mục [Cài đặt](#cài-đặt) trước khi chạy.
+
+Lưu đoạn sau thành `chain.mll`:
+
+```mll
+train Chain on Corpus {
+    can_fail: true
+    a: f32[2, 2]
+    b: f32[2, 2]
+    t1 = a @ b
+    t2 = t1 @ b
+}
+```
+
+Chạy:
+
+```sh
+cargo run --bin mll -- run chain.mll
+```
+
+Với `a = b = [[1, 2], [3, 4]]` (các giá trị mà driver tự điền), kết quả là:
+
+```
+t1 = a @ b: [7.0 10.0; 15.0 22.0]
+t2 = t1 @ b: [37.0 54.0; 81.0 118.0]
+```
+
+Khi tensor đầu vào chưa có giá trị, driver tự điền dữ liệu mẫu và in cảnh báo ra stderr. Để dùng giá trị thật, nạp chúng bằng `load_checkpoint`.
+
+## Ngôn ngữ, ngắn gọn
+
+- Mọi khối `train` và `infer` phải có `can_fail: true`.
+- `@` là nhân ma trận. `*` luôn là nhân từng phần tử. `+`, `-`, `*`, `/` broadcast theo quy tắc NumPy.
+- Khối `train` có thể khai báo `optimizer: AdamW { lr: ... }` (hoặc `Adam`) và `epochs: N`.
+- Trong khối `train`, khai dữ liệu bằng `input x: f32[...]`. Optimizer cập nhật mọi tensor số thực khác nhận gradient, kể cả tensor nạp từ checkpoint.
+- Số thực viết `0.0003` hoặc `3e-4`.
+- Mỗi tensor, cổng, dataset và field chỉ khai một lần trong khối của nó. Gán lại tên bằng `=` thì được.
+- Khối `infer` không được gọi `backward` hay `save_checkpoint`.
+- `save_checkpoint("file", w)` và `load_checkpoint("file", w)` ghi và đọc tensor theo tên. Mỗi chương trình một lệnh lưu và một lệnh nạp.
+- `save_checkpoint("file", w, every: 100)` lưu thêm sau mỗi 100 bước huấn luyện, đè lên cùng một file.
+
+### Hàm có sẵn
+
+| Nhóm | Hàm |
+|---|---|
+| Kích hoạt | `relu(x)`, `silu(x)`, `gelu(x)`, `softmax(x)` |
+| Từng phần tử | `minimum(a, b)`, `maximum(a, b)`, `scale(x, 0.5)`, `masked_fill(x, mask, 0.0)`, `copy(x)`, `cast(x, f32)`, `t = axpy(t, b, 0.5)` (cộng `0.5 * b` vào `t`) |
+| Rút gọn | `sum(x)`, `mean(x)`, `max(x)`, `argmax(x)` |
+| Mạng nơ-ron | `embedding(idx, w)`, `cross_entropy(logits, target)`, `rmsnorm(x, w, 0.00001)`, `layernorm(x, w, b, 0.00001)`, `rope(x, cos, sin, heads)`, `dense_attention(q, k, v, scale, causal)` |
+| Lấy mẫu | `sample(logits, temperature, top_k, seed)`, `(v, i) = topk(x, k)` |
+
+Đối số của hàm là tên tensor hoặc hằng số; biểu thức thì gán vào một tên ở dòng riêng trước. Đi ngược (`backward`) chưa qua được `topk`, `axpy` và attention dùng cache (báo `N-0042`); `argmax`, `sample`, `==`, `<` không có đạo hàm.
+
+## Huấn luyện
+
+Hồi quy tuyến tính `t = x @ w`, đáp số là `w = [2, -1]`. Tạo dữ liệu:
+
+```sh
+python3 - <<'PY'
+import struct
+def tensor(name, rows, cols, values):
+    n = name.encode()
+    return (struct.pack("<H", len(n)) + n + struct.pack("<iIqqQ", 2, 2, rows, cols, 4 * len(values))
+            + struct.pack(f"<{len(values)}f", *values))
+x = [1, 2, -1, 0.5, 0.25, -2, 3, 1]
+t = [2 * x[i] - x[i + 1] for i in range(0, 8, 2)]
+open("data.ckpt", "wb").write(b"MLLCKP01" + struct.pack("<II", 1, 2) + tensor("x", 4, 2, x) + tensor("t", 4, 1, t))
+PY
+```
+
+Lưu thành `fit.mll`:
+
+```mll
+train Fit on Corpus {
+    can_fail: true
+    optimizer: AdamW { lr: 0.05, weight_decay: 0.0 }
+    epochs: 600
+    input x: f32[4, 2]
+    input t: f32[4, 1]
+    w: f32[2, 1] = zeros()
+    load_checkpoint("data.ckpt", x, t)
+    y = x @ w
+    e = y - t
+    s = e * e
+    l = mean(s)
+    backward(l)
+    save_checkpoint("fit.ckpt", w)
+}
+```
+
+```sh
+cargo run --bin mll -- run fit.mll
+```
+
+Dòng `trained parameters: w` trên stderr liệt kê đúng những tensor mà optimizer sẽ sửa. Thấy tên dữ liệu ở đó nghĩa là thiếu từ `input`: loss vẫn giảm, nhưng do optimizer sửa dữ liệu, còn `w` học ra sai. mll in thêm cảnh báo khi một tensor nạp từ checkpoint bị huấn luyện mà không có giá trị đầu trong nguồn. Muốn tắt cảnh báo cho tham số thật thì viết giá trị đầu như `= zeros()`; `load_checkpoint` vẫn ghi đè nó. Các dòng `step k: loss = ...` hiện ngay trong lúc chạy, và `param w: [2.0; -1.0]` ở cuối là kết quả. Đường dẫn của `save_checkpoint` được kiểm trước khi huấn luyện.
+
+### Lưu định kỳ và chạy tiếp
+
+Với lượt chạy dài, thêm `every: N` để bị ngắt giữa chừng thì chỉ mất nhiều nhất N bước:
+
+```mll
+    save_checkpoint("fit.ckpt", x, t, w, every: 100)
+```
+
+- Cứ 100 bước mll ghi đè `fit.ckpt` và in `step 100: checkpoint saved (...)`. Sau bước cuối vẫn lưu như thường. Một bước là một khối dữ liệu, nên dataset có W khối thì mỗi epoch là W bước; chọn N là bội của W để checkpoint rơi đúng vào cuối epoch.
+- File cũ chỉ bị thay khi file mới đã ghi xong, nên ngắt lúc nào cũng còn một checkpoint dùng được. Bị giết đúng lúc đang ghi thì có thể sót lại file `fit.ckpt.tmp<số>`; xóa được.
+- Không ghi được giữa chừng (đĩa đầy chẳng hạn) thì mll cảnh báo rồi huấn luyện tiếp. Lần lưu cuối không ghi được mới là lỗi D-0406.
+- `every` cần `optimizer:` trong khối `train`.
+
+Để chạy tiếp, nạp lại chính file đó và đặt `epochs` là số epoch còn lại. Trạng thái của optimizer và vị trí trong dữ liệu nằm sẵn trong file, nên kết quả trùng từng byte với lượt không bị ngắt:
+
+```mll
+    load_checkpoint("fit.ckpt", x, t, w)
+```
+
+Ví dụ trên lưu cả `x` và `t` vì chương trình chỉ có một lệnh nạp. Dữ liệu lấy từ `dataset` thì chỉ cần lưu và nạp tham số.
+
+## Sinh token với KV-cache
+
+Khối `sequence` sinh token từng bước. Khai `KvCache` để attention nhìn thấy cả prompt lẫn các token đã sinh, mà mỗi bước chỉ tính token mới. Lưu thành `gen.mll`:
+
+```mll
+infer TinyLM {
+    can_fail: true
+    input prompt: i64[seq <= 512]
+    output tokens: i64[gen <= 64]
+    wte: f32[256, 64]
+    wq: f32[64, 64]
+    wk: f32[64, 64]
+    wv: f32[64, 64]
+    w_out: f32[64, 256]
+    sequence s from prompt {
+        kv: KvCache { heads: 4, head_dim: 16, max_tokens: 576 }
+        repeat 64 times {
+            x = embedding(s.last, wte)
+            q = x @ wq
+            k = x @ wk
+            v = x @ wv
+            kv.append(keep k, keep v)
+            y = attend(q, kv, 0.25)
+            logits = y @ w_out
+            next = argmax(logits)
+            tokens.append(keep next)
+            stop when next == 3
+        }
+    }
+}
+```
+
+Prompt là file `.tok`: 8 byte `MLLTOK01`, hai số u32 `1` và `0`, rồi các token i64, tất cả little-endian.
+
+```sh
+python3 -c "import struct; open('prompt.tok','wb').write(b'MLLTOK01' + struct.pack('<2I3q', 1, 0, 1, 2, 5))"
+cargo run --bin mll -- run --no-tensors --input prompt=prompt.tok gen.mll
+```
+
+Dòng `s: prompt 3 tokens, cache N/576 tokens` cho biết prompt dài bao nhiêu và cache đang giữ bao nhiêu token lúc dừng. Ví dụ này chưa nạp trọng số nên token sinh ra không có nghĩa; thêm `load_checkpoint("model.ckpt")` để dùng trọng số thật.
+
+- `kv.append(keep k, keep v)` ghi K, V của token hiện tại; `attend(q, kv, SCALE)` chạy attention trên mọi token trong cache. Cả `q`, `k`, `v` là `f32[1, heads * head_dim]`.
+- Mỗi lớp attention khai một `KvCache` riêng, cùng cấu hình.
+- Prompt được nạp theo khối tối đa 64 token. Phần thân tới `append` cuối có op trộn các token (như `sum`), hay ngân sách không đủ chỗ cho khối, thì prompt nạp từng token: kết quả tương đương, chỉ chậm hơn.
+- `max_tokens` phải ít nhất bằng cận của prompt cộng số bước trừ 1, không thì báo lỗi lúc biên dịch.
+- `s.last` là token cuối, `s.pos` là vị trí của nó, tính từ 0.
+- RoPE kiểu Llama: `q = rope(q, c, sn, 4)`, số cuối là số head, bằng `heads` của `KvCache`. `c`, `sn` là hàng cos, sin của vị trí hiện tại, rộng `head_dim / 2`: khai hai bảng `f32[max_tokens, head_dim / 2]` rồi lấy bằng `embedding(s.pos, bảng)`. Bỏ số head thì `rope` coi cả vector là một head, kết quả sẽ khác Llama khi có từ 2 head; mll in cảnh báo khi gặp cách viết này.
+- Thân `repeat` mang giá trị từ bước này sang bước sau (kiểu RNN, `h = f(h, x)`) cũng chạy qua mọi token của prompt trước khi sinh, không cần `KvCache`. Biến cộng dồn trong thân vì thế tính cả các token của prompt.
+
+## Cài đặt
+
+Cần có:
+
+- Linux x86_64 với glibc, CPU có AVX2 và FMA
+- Rust 1.89 trở lên
+- GCC, make, git
+- OpenBLAS 0.3.29, bản một luồng dùng lõi Haswell
+
+mll kiểm đúng bản OpenBLAS này lúc khởi động và từ chối chạy với bản khác. Gói OpenBLAS của bản phân phối thường không khớp, nên hãy tự build theo hai bước dưới đây.
+
+### 1. Build OpenBLAS
+
+Chạy ở một thư mục nằm ngoài repo mll. Lệnh `make` đầu tiên mất vài phút.
+
+```sh
+git clone --depth 1 --branch v0.3.29 https://github.com/OpenMathLib/OpenBLAS.git
+cd OpenBLAS
+make -j"$(nproc)" TARGET=HASWELL DYNAMIC_ARCH=1 DYNAMIC_LIST=HASWELL \
+    USE_THREAD=0 USE_LOCKING=1 NO_AFFINITY=1 NO_LAPACK=1 NOFORTRAN=1 \
+    libs netlib shared
+make TARGET=HASWELL DYNAMIC_ARCH=1 DYNAMIC_LIST=HASWELL \
+    USE_THREAD=0 USE_LOCKING=1 NO_AFFINITY=1 NO_LAPACK=1 NOFORTRAN=1 \
+    PREFIX="$HOME/.local/openblas-mll" install
+```
+
+Giữ nguyên các cờ. Ba cờ dễ bị bỏ sót:
+
+- `TARGET=HASWELL`: thiếu cờ này, OpenBLAS tự chọn theo máy build và có thể nhân ma trận sai.
+- `DYNAMIC_ARCH=1`: thiếu cờ này, OpenBLAS ghi tên lõi là `HASWELL` thay vì `Haswell`, và mll từ chối chạy.
+- `USE_LOCKING=1`: thiếu cờ này, mll vẫn chạy nhưng không chia phép nhân ma trận lớn cho hai luồng, và test `blas_parallel` không đạt.
+
+### 2. Trỏ mll tới bản vừa build
+
+```sh
+export MLL_OPENBLAS_DIR="$HOME/.local/openblas-mll/lib"
+export LD_LIBRARY_PATH="$MLL_OPENBLAS_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+`MLL_OPENBLAS_DIR` dùng lúc build mll, `LD_LIBRARY_PATH` dùng lúc chạy. Đặt cả hai trong mọi shell chạy mll, hoặc thêm vào `~/.bashrc`.
+
+Để kiểm tra, chạy ví dụ `chain.mll` ở đầu trang.
+
+### Lỗi thường gặp
+
+| Thông báo | Nguyên nhân |
+|---|---|
+| `cannot locate libopenblas.so.0` hoặc `does not contain libopenblas.so.0` khi build | `MLL_OPENBLAS_DIR` chưa đặt hoặc trỏ sai thư mục |
+| `error while loading shared libraries: libopenblas.so.0` | `LD_LIBRARY_PATH` chưa đặt |
+| `N-0035: backend init failed` | Đang nạp một bản OpenBLAS khác. Số `missing` là tổng của: 1 (không phải 0.3.29), 2 (lõi không phải Haswell), 4 (không phải bản một luồng) |
+
+Lỗi trong chương trình `.mll` in mã ở dòng đầu và vị trí ở trường `span: dòng:cột`. `U-0102` là lỗi cú pháp. `N-0043` là chương trình đúng nhưng `mll run` chưa chạy được dạng đó. `N-0042` là phép tính chưa có đạo hàm. `D-0401` là chỉ số hay token nằm ngoài miền; thông báo nêu tensor, vị trí và giá trị. `D-0407` là không đọc được file `.mll` hoặc không ghi được báo cáo.
+
+### Biến môi trường
+
+- `MLL_THREADS=N`: số luồng (1 là đơn luồng). Không đặt thì nhân ma trận ở làn `fast` dùng mọi lõi vật lý, phép tính từng phần tử trên tensor lớn dùng mọi luồng logic.
+- `MLL_KERNEL_PATH=ref|fast`: chọn làn kernel, mặc định `ref`. `ref` là làn chuẩn bit. `fast` dùng AVX2 và FMA, kết quả chỉ nằm trong dung sai so với `ref`.
+- `mll run --no-tensors`: in `...` thay cho giá trị tensor.
+
+## Build và test
+
+`MLL_BUILD_DIR` phải là một thư mục nằm ngoài repo. `MLL_OPENBLAS_DIR` và `LD_LIBRARY_PATH` đặt như ở mục Cài đặt.
+
+```sh
+export MLL_BUILD_DIR="$HOME/.cache/mll-build"
+tools/build_all.sh
+tools/test_all.sh
+```
+
+- `tools/build_all.sh` build workspace, biên dịch từng file C và kiểm symbol cấm.
+- `tools/test_all.sh` chạy toàn bộ test cargo.
+
+Chạy test trực tiếp:
+
+```sh
+cargo test --workspace --features fault-injection --locked --no-fail-fast
+```
+
+## Cấu trúc
+
+- `crates/mll-core`: lexer, parser, type checker, planner, verifier, budget, autodiff, chẩn đoán, kế toán trang.
+- `crates/mll-backend-cpu`: kernel C trong `csrc/` (làn ref và làn fast AVX2), FFI, dispatcher, khởi tạo OpenBLAS, pool KV-cache.
+- `crates/mll-cli`: driver `mll`.
+- `stdlib/`: khai báo mẫu cho bộ nhớ và optimizer.
+- `tools/`: script build và test.
+
+Luồng xử lý: lexer và parser dựng AST, type checker kiểm kiểu, planner tạo kế hoạch, verifier và budget kiểm kế hoạch, dispatcher gọi kernel C.
+
+## Lưu ý khi nhúng vào ứng dụng khác
+
+Khởi tạo OpenBLAS (`crates/mll-backend-cpu/src/blas_init.rs`) thay đổi trạng thái của cả tiến trình:
+
+- Gọi `blas_init::init` đúng một lần, trên luồng chính, khi tiến trình còn một luồng.
+- Trong lúc khởi tạo, SIGALRM được đặt về mặc định và có `alarm(10)`. Sau đó action cũ được khôi phục.
+- Sau khởi tạo, OpenBLAS giữ một vùng đệm khoảng 128 MiB.

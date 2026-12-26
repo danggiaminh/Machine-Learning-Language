@@ -1,0 +1,17 @@
+[package]
+name = "mll-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "mll"
+path = "src/main.rs"
+
+[features]
+# Cờ `--inject-fault` và mã tiêm lỗi cho test; không bật mặc định để không có
+# trong binary sản phẩm. tools/test_all.sh bật khi chạy cargo test.
+fault-injection = []
+
+[dependencies]
+mll-core = { path = "../mll-core" }
+mll-backend-cpu = { path = "../mll-backend-cpu" }

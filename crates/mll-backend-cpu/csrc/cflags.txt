@@ -1,0 +1,13 @@
+-std=c11
+-O2
+-fPIC
+-fvisibility=hidden
+-Wall
+-Wextra
+-Wpedantic
+-Werror
+-Werror=vla
+-Wshadow
+-Wstrict-prototypes
+-fno-fast-math
+-ffp-contract=off

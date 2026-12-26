@@ -1,0 +1,21 @@
+//! Lõi của mll: khai báo các module của core.
+pub mod ast;
+pub mod autodiff;
+pub mod check;
+pub mod checkpoint;
+pub mod codes;
+pub mod data;
+pub mod diag;
+pub mod dtype;
+pub mod layout;
+pub mod lexer;
+pub mod paged;
+pub mod parser;
+pub mod plan;
+pub mod prelude;
+pub mod regions;
+pub mod schema;
+pub mod transpose;
+pub mod typeck;
+pub mod types;
+pub mod view;

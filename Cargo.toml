@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/mll-core", "crates/mll-backend-cpu", "crates/mll-cli"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"

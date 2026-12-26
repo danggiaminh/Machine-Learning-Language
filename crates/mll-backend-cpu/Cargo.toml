@@ -1,0 +1,53 @@
+[package]
+name = "mll-backend-cpu"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+mll-core = { path = "../mll-core" }
+
+[[test]]
+name = "blas_init"
+path = "tests/blas_init.rs"
+harness = false
+
+[[test]]
+name = "paged_pool"
+path = "tests/paged_pool.rs"
+harness = false
+
+[[test]]
+name = "matmul_runtime_shapes"
+path = "tests/matmul_runtime_shapes.rs"
+harness = false
+
+
+[[test]]
+name = "paged_scratch_floor"
+path = "tests/paged_scratch_floor.rs"
+harness = false
+
+[[test]]
+name = "blas_parallel"
+path = "tests/blas_parallel.rs"
+harness = false
+
+[[test]]
+name = "run_step_api"
+path = "tests/run_step_api.rs"
+harness = false
+
+[[test]]
+name = "runner_values"
+path = "tests/runner_values.rs"
+harness = false
+
+[[test]]
+name = "runner_values_par"
+path = "tests/runner_values_par.rs"
+harness = false
+
+[[test]]
+name = "backward_chain_ops"
+path = "tests/backward_chain_ops.rs"
+harness = false

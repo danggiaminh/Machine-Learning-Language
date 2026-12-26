@@ -1,0 +1,734 @@
+//! Kiểm thử vòng decode của `mll run`.
+//!
+//! Chạy binary thật qua `CARGO_BIN_EXE_mll`. Mỗi ca có thư mục
+//! tạm riêng, xóa khi kết thúc. Không dung sai: token là số nguyên so đúng từng chữ;
+//! trọng số là 0, 1 hoặc số dyadic nhỏ nên tích ma trận đúng tuyệt đối.
+//!
+//! Kỳ vọng tính tay:
+//! - Greedy: wte là ma trận đơn vị 8×8, w_out là hoán vị vòng t -> (t+1) mod 8. Logits
+//!   của token t là one-hot tại t+1, argmax duy nhất. Prompt [0, 2], 4 bước: [3 4 5 6];
+//!   8 bước: [3 4 5 6 7 0 1 2]. Prompt [0, 1], 4 bước: [2 3 4 5].
+//! - Luật seed: wte mọi hàng [1, 0] (D = 2), hàng 0 của w_out là L, hàng 1 bằng 0, nên
+//!   logits = L ở mọi bước. L không phẳng và argmax của L là 6 (L[6] = 0.875 lớn nhất).
+//!   N bước sample bằng N hàng của sample trên [N, 8] cùng hàng L, cùng seed 42: so hai
+//!   dãy với nhau, không đặt số kỳ vọng cho sample.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use mll_core::checkpoint::{CheckpointTensor, write_checkpoint};
+use mll_core::data::write_tok;
+use mll_core::dtype::DType;
+
+/// (mã thoát, stdout, stderr).
+type Outcome = (i32, String, String);
+
+/// Logits hằng của mô hình lược: không phẳng, argmax duy nhất ở chỉ số 6.
+const L: [f32; 8] = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0];
+
+/// Thân greedy: argmax của logits rồi append.
+const GREEDY_STEP: &str = "            x = embedding(s.last, wte)\n            logits = x @ w_out\n            next = argmax(logits)\n            tokens.append(keep next)\n";
+
+/// Thư mục tạm riêng của một ca. Rơi khỏi phạm vi là xóa, nên không rò file.
+struct CaseDir(PathBuf);
+
+impl CaseDir {
+    fn new(tag: &str) -> CaseDir {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        let dir = base.join(format!("mll_cli_decode_{pid}_{tag}_{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục tạm của ca");
+        CaseDir(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for CaseDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Chạy `mll run [flags] <program>` với cwd `cwd`; `program` là đường dẫn tuyệt đối.
+fn run_mll(cwd: &Path, program: &Path, flags: &[&str], env: &[(&str, &str)]) -> Outcome {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mll"));
+    command.current_dir(cwd);
+    command.arg("run").args(flags).arg(program);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let out = command.output().expect("chạy binary mll");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Ghi `source` thành `name` trong thư mục ca rồi chạy, cwd là thư mục ca.
+fn run_in(
+    dir: &CaseDir,
+    name: &str,
+    source: &str,
+    flags: &[&str],
+    env: &[(&str, &str)],
+) -> Outcome {
+    let program = dir.path(name);
+    std::fs::write(&program, source).expect("ghi chương trình");
+    run_mll(&dir.0, &program, flags, env)
+}
+
+/// Cờ `--input <cổng>=<đường dẫn>`.
+fn input_flag(port: &str, file: &Path) -> String {
+    format!("{port}={}", file.display())
+}
+
+/// Ghi `prompt` vào `prompt.tok` của ca và trả về đường dẫn của tệp.
+fn write_prompt(dir: &CaseDir, prompt: &[i64]) -> PathBuf {
+    let tok = dir.path("prompt.tok");
+    write_tok(&tok, prompt).expect("ghi prompt");
+    tok
+}
+
+/// Ghi `prompt` vào `prompt.tok` của ca rồi chạy `name` với `--input prompt=<file>`.
+fn run_decode(
+    dir: &CaseDir,
+    name: &str,
+    source: &str,
+    prompt: &[i64],
+    env: &[(&str, &str)],
+) -> Outcome {
+    let tok = write_prompt(dir, prompt);
+    let input = input_flag("prompt", &tok);
+    run_in(dir, name, source, &["--input", input.as_str()], env)
+}
+
+/// Tensor f32 của checkpoint với shape và giá trị little-endian.
+fn f32_tensor(name: &str, shape: &[i64], vals: &[f32]) -> CheckpointTensor {
+    CheckpointTensor {
+        name: name.to_string(),
+        dtype: DType::F32,
+        shape: shape.to_vec(),
+        data: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    }
+}
+
+/// Ghi checkpoint `name` trong thư mục ca.
+fn write_ckpt(dir: &CaseDir, name: &str, tensors: &[CheckpointTensor]) {
+    write_checkpoint(&dir.path(name), tensors).expect("ghi checkpoint");
+}
+
+/// wte là ma trận đơn vị 8×8 và w_out là hoán vị vòng t -> (t+1) mod 8 (D = 8).
+fn chain_weights() -> Vec<CheckpointTensor> {
+    let wte: Vec<f32> = (0..64)
+        .map(|i| if i / 8 == i % 8 { 1.0 } else { 0.0 })
+        .collect();
+    let w_out: Vec<f32> = (0..64)
+        .map(|i| if i % 8 == (i / 8 + 1) % 8 { 1.0 } else { 0.0 })
+        .collect();
+    vec![
+        f32_tensor("wte", &[8, 8], &wte),
+        f32_tensor("w_out", &[8, 8], &w_out),
+    ]
+}
+
+/// wte mọi hàng [1, 0] (D = 2), hàng 0 của w_out là L, hàng 1 bằng 0: logits = L mọi bước.
+fn const_weights() -> Vec<CheckpointTensor> {
+    let wte: Vec<f32> = (0..8).flat_map(|_| [1.0, 0.0]).collect();
+    let w_out: Vec<f32> = L.iter().copied().chain([0.0; 8]).collect();
+    vec![
+        f32_tensor("wte", &[8, 2], &wte),
+        f32_tensor("w_out", &[2, 8], &w_out),
+    ]
+}
+
+/// `rows` hàng giống hệt L, tên `name`, shape [rows, 8].
+fn rows_weights(name: &str, rows: usize) -> Vec<CheckpointTensor> {
+    let vals: Vec<f32> = (0..rows).flat_map(|_| L).collect();
+    vec![f32_tensor(name, &[rows as i64, 8], &vals)]
+}
+
+/// Chương trình decode trên `ckpt` (wte f32[8, d], w_out f32[d, 8]): `body` là các câu
+/// trong `repeat`, thụt lề 12 cột, mỗi câu một dòng; `cap` là cận sức chứa của tokens.
+fn decode_src(ckpt: &str, d: u32, repeat: u32, cap: u32, body: &str) -> String {
+    format!(
+        "infer M {{\n    can_fail: true\n    input prompt: i64[seq <= 512]\n    output tokens: i64[gen <= {cap}]\n    wte: f32[8, {d}]\n    w_out: f32[{d}, 8]\n    load_checkpoint(\"{ckpt}\", wte, w_out)\n    sequence s from prompt {{\n        repeat {repeat} times {{\n{body}        }}\n    }}\n}}\n"
+    )
+}
+
+/// Thân sample với nhiệt độ `temp` (nguyên văn), top_k `k`, seed 42.
+fn sample_step(temp: &str, k: u32) -> String {
+    format!(
+        "            x = embedding(s.last, wte)\n            logits = x @ w_out\n            next = sample(logits, {temp}, {k}, 42)\n            tokens.append(keep next)\n"
+    )
+}
+
+/// Thân greedy kèm `stop when next == eos` đứng sau append.
+fn stop_step(eos: u32) -> String {
+    format!("{GREEDY_STEP}            stop when next == {eos}\n")
+}
+
+/// Chương trình không sequence: `next = <call>` trên `lg` f32[rows, 8] nạp từ rows.ckpt.
+fn top_src(rows: u32, call: &str) -> String {
+    format!(
+        "infer M {{\n    can_fail: true\n    lg: f32[{rows}, 8]\n    load_checkpoint(\"rows.ckpt\", lg)\n    next = {call}\n}}\n"
+    )
+}
+
+/// Chương trình có sequence và `next = sample(lg, 1, 0, 42)` rồi append: rows là số
+/// hàng của `lg` (rows.ckpt). Hai hàng cho `next` hai phần tử, đó là U-0203.
+fn two_row_src(rows: u32) -> String {
+    format!(
+        "infer M {{\n    can_fail: true\n    input prompt: i64[seq <= 512]\n    output tokens: i64[gen <= 64]\n    lg: f32[{rows}, 8]\n    load_checkpoint(\"rows.ckpt\", lg)\n    sequence s from prompt {{\n        repeat 2 times {{\n            next = sample(lg, 1, 0, 42)\n            tokens.append(keep next)\n        }}\n    }}\n}}\n"
+    )
+}
+
+/// Chương trình greedy có sequence, nạp `mix.ckpt` (wte, w_out, lg); `top` là câu đặt ở
+/// đỉnh khối, trước sequence (rỗng nếu không có).
+fn top_sample_src(top: &str) -> String {
+    format!(
+        "infer M {{\n    can_fail: true\n    input prompt: i64[seq <= 512]\n    output tokens: i64[gen <= 64]\n    wte: f32[8, 8]\n    w_out: f32[8, 8]\n    lg: f32[1, 8]\n    load_checkpoint(\"mix.ckpt\", wte, w_out, lg)\n{top}    sequence s from prompt {{\n        repeat 4 times {{\n{GREEDY_STEP}        }}\n    }}\n}}\n"
+    )
+}
+
+/// Các số nguyên trong một chuỗi; dấu '-' đứng ngay trước số được giữ lại.
+fn ints_in(text: &str) -> Vec<i64> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .filter(|t| !t.is_empty())
+        .map(|t| t.parse::<i64>().expect("số nguyên"))
+        .collect()
+}
+
+/// Số trong `[...]` của dòng đầu tiên bắt đầu bằng `prefix`, ví dụ "tokens: [".
+fn bracket_ints(stdout: &str, prefix: &str) -> Vec<i64> {
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("thiếu dòng {prefix:?}: {stdout:?}"));
+    let inner = line[prefix.len()..].split(']').next().unwrap_or("");
+    ints_in(inner)
+}
+
+/// Số trong phần giá trị (sau ": " đầu tiên) của dòng snapshot cuối cùng bắt đầu bằng
+/// `head`, ví dụ "next = argmax(logits)".
+fn snapshot_ints(stdout: &str, head: &str) -> Vec<i64> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| line.starts_with(head))
+        .unwrap_or_else(|| panic!("thiếu dòng snapshot {head:?}: {stdout:?}"));
+    let (_, value) = line.split_once(": ").expect("dòng snapshot có ': '");
+    ints_in(value)
+}
+
+/// Greedy `steps` bước trên `chain.ckpt` với prompt `prompt`; trả về dãy token, và
+/// phải chạy được.
+fn chain_decode(dir: &CaseDir, prompt: &[i64], steps: u32) -> Vec<i64> {
+    write_ckpt(dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, steps, 64, GREEDY_STEP);
+    let (code, stdout, stderr) = run_decode(dir, "chain.mll", &src, prompt, &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    bracket_ints(&stdout, "tokens: [")
+}
+
+// ---------------------------------------------------------------------------
+// Greedy: chuỗi cố định; token cuối của prompt quyết định, token đầu thì không.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn greedy_chain_from_prompt_0_2_gives_3_4_5_6() {
+    let dir = CaseDir::new("greedy_base");
+    assert_eq!(chain_decode(&dir, &[0, 2], 4), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn greedy_last_prompt_token_decides_the_output() {
+    let dir = CaseDir::new("greedy_last");
+    assert_eq!(chain_decode(&dir, &[0, 1], 4), vec![2, 3, 4, 5]);
+    assert_eq!(chain_decode(&dir, &[0, 2], 4), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn greedy_first_prompt_token_does_not_affect_output() {
+    let dir = CaseDir::new("greedy_first");
+    assert_eq!(chain_decode(&dir, &[5, 2], 4), vec![3, 4, 5, 6]);
+    assert_eq!(chain_decode(&dir, &[7, 2], 4), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn weights_unchanged_after_loop_one_and_eight_steps_agree() {
+    let dir = CaseDir::new("greedy_weights");
+    let one = chain_decode(&dir, &[0, 2], 1);
+    let eight = chain_decode(&dir, &[0, 2], 8);
+    assert_eq!(one, vec![3]);
+    assert_eq!(eight, vec![3, 4, 5, 6, 7, 0, 1, 2]);
+    assert_eq!(one[0], eight[0]);
+}
+
+// ---------------------------------------------------------------------------
+// stop when: dừng sau khi eos đã append; không có eos thì đủ N bước.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_when_eos_ends_the_loop_after_appending_eos() {
+    let dir = CaseDir::new("stop_hit");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 8, 64, &stop_step(5));
+    let (code, stdout, stderr) = run_decode(&dir, "stop.mll", &src, &[0, 2], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5]);
+}
+
+#[test]
+fn stop_when_eos_absent_runs_all_steps() {
+    let dir = CaseDir::new("stop_miss");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, &stop_step(0));
+    let (code, stdout, stderr) = run_decode(&dir, "stop.mll", &src, &[0, 2], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5, 6]);
+}
+
+// ---------------------------------------------------------------------------
+// Luật seed và top_k = 1: logits hằng, N bước sample bằng N hàng của sample [N, 8].
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sample_decode_steps_equal_rows_of_one_batched_sample_in_both_lanes() {
+    for lane in ["ref", "fast"] {
+        let dir = CaseDir::new(&format!("seed_{lane}"));
+        write_ckpt(&dir, "const.ckpt", &const_weights());
+        write_ckpt(&dir, "rows.ckpt", &rows_weights("lg", 8));
+        let env = [("MLL_KERNEL_PATH", lane)];
+        let src = decode_src("const.ckpt", 2, 8, 64, &sample_step("1", 0));
+        let (code, stdout, stderr) = run_decode(&dir, "d.mll", &src, &[0], &env);
+        assert_eq!(code, 0, "{lane}: stdout={stdout:?} stderr={stderr:?}");
+        let steps = bracket_ints(&stdout, "tokens: [");
+        assert!(steps.iter().any(|t| *t != steps[0]), "{lane}: {steps:?}");
+        let batch = top_src(8, "sample(lg, 1, 0, 42)");
+        let (code, stdout, stderr) = run_in(&dir, "b.mll", &batch, &[], &env);
+        assert_eq!(code, 0, "{lane}: stdout={stdout:?} stderr={stderr:?}");
+        let rows = snapshot_ints(&stdout, "next = sample(lg, 1, 0, 42)");
+        assert_eq!(steps.len(), 8, "{lane}: {stdout:?}");
+        assert_eq!(steps, rows, "{lane}");
+    }
+}
+
+#[test]
+fn sample_top_k_one_inside_sequence_equals_greedy_chain() {
+    let dir = CaseDir::new("topk1_seq");
+    let greedy = chain_decode(&dir, &[0, 2], 4);
+    assert_eq!(greedy, vec![3, 4, 5, 6]);
+    let src = decode_src("chain.ckpt", 8, 4, 64, &sample_step("1", 1));
+    let (code, stdout, stderr) = run_decode(&dir, "k1.mll", &src, &[0, 2], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), greedy);
+    assert!(stdout.contains("sample(logits, 1, 1, 42)"), "{stdout:?}");
+}
+
+#[test]
+fn sample_top_k_one_outside_sequence_equals_argmax() {
+    let dir = CaseDir::new("topk1_top");
+    write_ckpt(&dir, "rows.ckpt", &rows_weights("lg", 1));
+    let sample = top_src(1, "sample(lg, 1, 1, 42)");
+    let (code, stdout, stderr) = run_in(&dir, "s.mll", &sample, &[], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.contains("sample(lg, 1, 1, 42)"), "{stdout:?}");
+    let sampled = snapshot_ints(&stdout, "next = sample(lg, 1, 1, 42)");
+    let arg = top_src(1, "argmax(lg)");
+    let (code, stdout, stderr) = run_in(&dir, "a.mll", &arg, &[], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    let argmax = snapshot_ints(&stdout, "next = argmax(lg)");
+    assert_eq!(argmax, vec![6], "{stdout:?}");
+    assert_eq!(sampled, argmax);
+}
+
+// ---------------------------------------------------------------------------
+// Lỗi và đối chứng: mỗi lỗi có ca đúng đi cặp, chỉ khác đúng một chỗ.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn missing_input_flag_is_d0401_naming_port_and_flag() {
+    let dir = CaseDir::new("no_input");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let (code, stdout, stderr) = run_in(&dir, "g.mll", &src, &[], &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(!stdout.contains("tokens:"), "{stdout:?}");
+    assert!(stderr.contains("D-0401"), "{stderr:?}");
+    assert!(stderr.contains("prompt"), "{stderr:?}");
+    assert!(stderr.contains("--input"), "{stderr:?}");
+    // Đối chứng: chương trình có sequence nhưng không đọc s.last chạy được, không cần --input.
+    write_ckpt(&dir, "rows.ckpt", &rows_weights("lg", 1));
+    let (code, stdout, stderr) = run_in(&dir, "t1.mll", &two_row_src(1), &[], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: [").len(), 2);
+}
+
+#[test]
+fn empty_prompt_is_d0401_and_one_token_prompt_runs() {
+    let dir = CaseDir::new("empty_prompt");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let (code, stdout, stderr) = run_decode(&dir, "g.mll", &src, &[], &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(!stdout.contains("tokens:"), "{stdout:?}");
+    assert!(stderr.contains("D-0401"), "{stderr:?}");
+    // Đối chứng: prompt một token chạy được; 0 -> 1 -> 2 -> 3 -> 4.
+    assert_eq!(chain_decode(&dir, &[0], 4), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn prompt_longer_than_bound_is_d0401_not_truncated() {
+    let dir = CaseDir::new("long_prompt");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let too_long = [0_i64; 513];
+    let (code, stdout, stderr) = run_decode(&dir, "g.mll", &src, &too_long, &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(!stdout.contains("tokens:"), "{stdout:?}");
+    assert!(stderr.contains("D-0401"), "{stderr:?}");
+    // Đối chứng: đúng 512 token (bằng cận) chạy được; token cuối là 0.
+    let at_bound = [0_i64; 512];
+    let (code, stdout, stderr) = run_decode(&dir, "g.mll", &src, &at_bound, &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn corrupt_tok_file_is_d0405_and_valid_file_runs() {
+    let dir = CaseDir::new("corrupt_tok");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let tok = dir.path("prompt.tok");
+    std::fs::write(&tok, b"not a tok file: no magic header here").expect("ghi file hỏng");
+    let input = input_flag("prompt", &tok);
+    let flags = ["--input", input.as_str()];
+    let (code, stdout, stderr) = run_in(&dir, "g.mll", &src, &flags, &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(!stdout.contains("tokens:"), "{stdout:?}");
+    assert!(stderr.contains("D-0405"), "{stderr:?}");
+    // Đối chứng: cùng chương trình, tệp đúng định dạng.
+    assert_eq!(chain_decode(&dir, &[0, 2], 4), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn missing_tok_file_is_d0405() {
+    let dir = CaseDir::new("missing_tok");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let missing = dir.path("nope.tok");
+    let input = input_flag("prompt", &missing);
+    let flags = ["--input", input.as_str()];
+    let (code, stdout, stderr) = run_in(&dir, "g.mll", &src, &flags, &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(!stdout.contains("tokens:"), "{stdout:?}");
+    assert!(stderr.contains("D-0405"), "{stderr:?}");
+}
+
+#[test]
+fn input_flag_without_equals_is_usage_error_exit_2() {
+    let dir = CaseDir::new("usage_form");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let flags = ["--input", "prompt"];
+    let (code, stdout, stderr) = run_in(&dir, "g.mll", &src, &flags, &[]);
+    assert_eq!(code, 2, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    // Đối chứng: cùng chương trình với cờ đúng dạng.
+    assert_eq!(chain_decode(&dir, &[0, 2], 4), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn input_flag_unknown_port_is_usage_error_exit_2() {
+    let dir = CaseDir::new("usage_port");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let tok = write_prompt(&dir, &[0, 2]);
+    let wrong = input_flag("nope", &tok);
+    let flags = ["--input", wrong.as_str()];
+    let (code, stdout, stderr) = run_in(&dir, "g.mll", &src, &flags, &[]);
+    assert_eq!(code, 2, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    // Đối chứng: đúng tên cổng.
+    assert_eq!(chain_decode(&dir, &[0, 2], 4), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn input_flag_repeated_port_is_usage_error_exit_2() {
+    let dir = CaseDir::new("usage_dup");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let tok = write_prompt(&dir, &[0, 2]);
+    let once = input_flag("prompt", &tok);
+    let flags = ["--input", once.as_str(), "--input", once.as_str()];
+    let (code, stdout, stderr) = run_in(&dir, "g.mll", &src, &flags, &[]);
+    assert_eq!(code, 2, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    // Đối chứng: một lần truyền cổng.
+    assert_eq!(chain_decode(&dir, &[0, 2], 4), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn prompt_last_token_outside_vocab_is_d0401_from_embedding() {
+    let dir = CaseDir::new("oov");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let (code, stdout, stderr) = run_decode(&dir, "g.mll", &src, &[0, 8], &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(!stdout.contains("tokens:"), "{stdout:?}");
+    assert!(stderr.contains("D-0401"), "{stderr:?}");
+    // Đối chứng: token cuối 7 = V - 1 nằm trong miền: 7 -> 0 -> 1 -> 2 -> 3.
+    assert_eq!(chain_decode(&dir, &[0, 7], 4), vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn sample_over_two_rows_into_append_is_u0203_and_one_row_runs() {
+    let dir = CaseDir::new("two_rows");
+    write_ckpt(&dir, "rows.ckpt", &rows_weights("lg", 2));
+    let (code, stdout, stderr) = run_decode(&dir, "t.mll", &two_row_src(2), &[0], &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("U-0203"), "{stderr:?}");
+    // Đối chứng: một hàng chạy được, mỗi bước một token.
+    write_ckpt(&dir, "rows.ckpt", &rows_weights("lg", 1));
+    let (code, stdout, stderr) = run_decode(&dir, "t1.mll", &two_row_src(1), &[0], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: [").len(), 2);
+}
+
+#[test]
+fn repeat_above_gen_capacity_is_u0304_and_fitting_repeat_runs() {
+    let dir = CaseDir::new("capacity");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let over = decode_src("chain.ckpt", 8, 5, 4, GREEDY_STEP);
+    let (code, stdout, stderr) = run_decode(&dir, "over.mll", &over, &[0, 2], &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("U-0304"), "{stderr:?}");
+    // Đối chứng: repeat bằng cận gen chạy được.
+    let fit = decode_src("chain.ckpt", 8, 4, 4, GREEDY_STEP);
+    let (code, stdout, stderr) = run_decode(&dir, "fit.mll", &fit, &[0, 2], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn backward_in_body_is_u0302_and_without_it_runs() {
+    let dir = CaseDir::new("backward_body");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let body = "            x = embedding(s.last, wte)\n            logits = x @ w_out\n            l = sum(logits)\n            backward(l)\n            next = argmax(logits)\n            tokens.append(keep next)\n";
+    let src = decode_src("chain.ckpt", 8, 4, 64, body);
+    let (code, stdout, stderr) = run_decode(&dir, "bw.mll", &src, &[0, 2], &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("U-0302"), "{stderr:?}");
+    // Đối chứng: bỏ hai câu backward thì chạy được.
+    assert_eq!(chain_decode(&dir, &[0, 2], 4), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn top_level_sample_with_sequence_is_n0043_and_without_it_runs() {
+    let dir = CaseDir::new("top_sample");
+    let mut mix = chain_weights();
+    mix.extend(rows_weights("lg", 1));
+    write_ckpt(&dir, "mix.ckpt", &mix);
+    let bad = top_sample_src("    first = sample(lg, 1, 0, 42)\n");
+    let (code, stdout, stderr) = run_decode(&dir, "bad.mll", &bad, &[0, 2], &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("N-0043"), "{stderr:?}");
+    // Đối chứng: thay sample bằng op tất định ở cùng chỗ thì chạy được (lg phải có op
+    // dùng vì tensor trong danh sách checkpoint cần slot arena).
+    let ok = top_sample_src("    first = silu(lg)\n");
+    let (code, stdout, stderr) = run_decode(&dir, "ok.mll", &ok, &[0, 2], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5, 6]);
+}
+
+#[test]
+fn top_k_one_still_validates_temperature() {
+    let dir = CaseDir::new("temp_k1");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let bad = decode_src("chain.ckpt", 8, 4, 64, &sample_step("0", 1));
+    let (code, stdout, stderr) = run_decode(&dir, "t0.mll", &bad, &[0, 2], &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(!stdout.contains("tokens:"), "{stdout:?}");
+    // Đối chứng: nhiệt độ 1 với top_k = 1 chạy được.
+    let good = decode_src("chain.ckpt", 8, 4, 64, &sample_step("1", 1));
+    let (code, stdout, stderr) = run_decode(&dir, "t1.mll", &good, &[0, 2], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5, 6]);
+}
+
+// ---------------------------------------------------------------------------
+// Báo cáo: dòng prompt, snapshot bước cuối, nguyên văn lời gọi sample.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn report_prints_prompt_line_from_input_file() {
+    let dir = CaseDir::new("report_prompt");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let (code, stdout, stderr) = run_decode(&dir, "g.mll", &src, &[0, 2], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "prompt: ["), vec![0, 2]);
+}
+
+#[test]
+fn report_last_step_snapshot_shows_final_token() {
+    let dir = CaseDir::new("report_last");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let (code, stdout, stderr) = run_decode(&dir, "g.mll", &src, &[0, 2], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    // Bước 4 (cuối) có next = 6.
+    assert_eq!(snapshot_ints(&stdout, "next = argmax(logits)"), vec![6]);
+}
+
+#[test]
+fn report_sample_line_keeps_source_call_and_seed() {
+    let dir = CaseDir::new("report_sample");
+    write_ckpt(&dir, "const.ckpt", &const_weights());
+    let src = decode_src("const.ckpt", 2, 2, 64, &sample_step("1", 0));
+    let (code, stdout, stderr) = run_decode(&dir, "d.mll", &src, &[0], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.contains("sample(logits, 1, 0, 42)"), "{stdout:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Hai lane: ref và fast cho cùng byte đầu ra.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn greedy_decode_fast_lane_matches_ref_byte_for_byte() {
+    let dir = CaseDir::new("lanes_greedy");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    let ref_env = [("MLL_KERNEL_PATH", "ref")];
+    let (code, stdout, stderr) = run_decode(&dir, "g.mll", &src, &[0, 2], &ref_env);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    let fast_env = [("MLL_KERNEL_PATH", "fast")];
+    let (fcode, fstdout, fstderr) = run_decode(&dir, "g.mll", &src, &[0, 2], &fast_env);
+    assert_eq!(fcode, 0, "stdout={fstdout:?} stderr={fstderr:?}");
+    assert_eq!(fstdout, stdout, "fast lane phải byte-identical với ref");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5, 6]);
+}
+
+// ---------------------------------------------------------------------------
+// Đường dẫn của --input tương đối theo thư mục hiện hành, không theo thư mục chương trình.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn input_path_resolves_against_cwd_not_program_dir() {
+    let dir = CaseDir::new("relative");
+    std::fs::create_dir_all(dir.path("prog")).expect("tạo thư mục chương trình");
+    write_ckpt(&dir, "prog/chain.ckpt", &chain_weights());
+    write_prompt(&dir, &[0, 2]);
+    let src = decode_src("chain.ckpt", 8, 4, 64, GREEDY_STEP);
+    std::fs::write(dir.path("prog/rel.mll"), src).expect("ghi chương trình");
+    let program = dir.path("prog/rel.mll");
+    let flags = ["--input", "prompt=prompt.tok"];
+    let (code, stdout, stderr) = run_mll(&dir.0, &program, &flags, &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5, 6]);
+}
+
+// ---------------------------------------------------------------------------
+// Dừng sớm vì eos: snapshot là của bước có eos; stdout bỏ dòng tokens phải
+// trùng chương trình repeat đúng số bước đã chạy, không có stop when.
+// ---------------------------------------------------------------------------
+
+/// Stdout nguyên văn nhưng bỏ dòng `tokens: [..]`.
+fn without_tokens(stdout: &str) -> String {
+    stdout
+        .lines()
+        .filter(|line| !line.starts_with("tokens: ["))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn eos_argmax_snapshots_belong_to_eos_step_and_match_repeat_reference() {
+    // Chuỗi từ prompt [0, 2] là 3, 4, 5, 6: eos ở bước 1, 3 và 4.
+    let dir = CaseDir::new("eos_argmax");
+    write_ckpt(&dir, "chain.ckpt", &chain_weights());
+    for (eos, steps) in [(3_u32, 1_u32), (5, 3), (6, 4)] {
+        let stop = decode_src("chain.ckpt", 8, 8, 64, &stop_step(eos));
+        let (code, stdout, stderr) = run_decode(&dir, "stop.mll", &stop, &[0, 2], &[]);
+        assert_eq!(code, 0, "eos={eos} stdout={stdout:?} stderr={stderr:?}");
+        let expected: Vec<i64> = [3, 4, 5, 6][..steps as usize].to_vec();
+        assert_eq!(bracket_ints(&stdout, "tokens: ["), expected, "eos={eos}");
+        assert_eq!(
+            snapshot_ints(&stdout, "next = argmax(logits)"),
+            vec![i64::from(eos)],
+            "eos={eos}: {stdout:?}"
+        );
+        // Đối chứng: repeat đúng số bước đã chạy, không có stop when.
+        let reference = decode_src("chain.ckpt", 8, steps, 64, GREEDY_STEP);
+        let (rcode, rstdout, rstderr) = run_decode(&dir, "ref.mll", &reference, &[0, 2], &[]);
+        assert_eq!(rcode, 0, "eos={eos} stdout={rstdout:?} stderr={rstderr:?}");
+        assert_eq!(
+            without_tokens(&stdout),
+            without_tokens(&rstdout),
+            "eos={eos}"
+        );
+    }
+}
+
+#[test]
+fn eos_sample_snapshot_uses_step_seed_and_matches_repeat_reference() {
+    // Logits L ở mọi bước; seed bước t là 42 + t·C nên dãy 8 bước khớp hàng của batch
+    // sample [8, 8] cùng seed; chạy dừng ở eos là tiền tố của dãy 8 bước.
+    let dir = CaseDir::new("eos_sample");
+    write_ckpt(&dir, "const.ckpt", &const_weights());
+    write_ckpt(&dir, "rows.ckpt", &rows_weights("lg", 8));
+    let full = decode_src("const.ckpt", 2, 8, 64, &sample_step("1", 0));
+    let (code, stdout, stderr) = run_decode(&dir, "full.mll", &full, &[0], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    let tokens = bracket_ints(&stdout, "tokens: [");
+    assert_eq!(tokens.len(), 8, "{stdout:?}");
+    let batch = top_src(8, "sample(lg, 1, 0, 42)");
+    let (bcode, bstdout, bstderr) = run_in(&dir, "batch.mll", &batch, &[], &[]);
+    assert_eq!(bcode, 0, "stdout={bstdout:?} stderr={bstderr:?}");
+    let rows = snapshot_ints(&bstdout, "next = sample(lg, 1, 0, 42)");
+    assert_eq!(tokens, rows, "seed theo bước lệch khỏi luật seed");
+    // eos là token mới đầu tiên sau bước 0 (chưa xuất hiện trước đó): chạy dừng ở bước k.
+    let k = (1..tokens.len())
+        .find(|&i| !tokens[..i].contains(&tokens[i]))
+        .expect("có token mới sau bước 0");
+    let eos = tokens[k];
+    let stop = format!(
+        "{}            stop when next == {eos}\n",
+        sample_step("1", 0)
+    );
+    let src = decode_src("const.ckpt", 2, 8, 64, &stop);
+    let (code, stdout, stderr) = run_decode(&dir, "stop.mll", &src, &[0], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(
+        bracket_ints(&stdout, "tokens: ["),
+        tokens[..=k].to_vec(),
+        "eos={eos}"
+    );
+    assert_eq!(
+        snapshot_ints(&stdout, "next = sample(logits, 1, 0, 42)"),
+        vec![eos],
+        "eos={eos}: {stdout:?}"
+    );
+    // Đối chứng: repeat k+1 bước, không có stop when, cùng mọi dòng trừ tokens.
+    let reference = decode_src("const.ckpt", 2, (k + 1) as u32, 64, &sample_step("1", 0));
+    let (rcode, rstdout, rstderr) = run_decode(&dir, "ref.mll", &reference, &[0], &[]);
+    assert_eq!(rcode, 0, "stdout={rstdout:?} stderr={rstderr:?}");
+    assert_eq!(
+        without_tokens(&stdout),
+        without_tokens(&rstdout),
+        "eos={eos}"
+    );
+}
