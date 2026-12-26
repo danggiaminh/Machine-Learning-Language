@@ -80,6 +80,8 @@ pub enum DispatchError {
     /// runner không ghi được. Runner backward không được lặng lẽ bỏ qua
     /// bước đó: trả lỗi typed này trước khi chạm arena grad.
     BackwardUnsupported { op: String },
+    /// Lane gpu: một lời gọi Vulkan hỏng (N-0044, hay R-0111 khi hết bộ nhớ thiết bị).
+    Gpu(crate::gpu::GpuError),
 }
 
 impl std::fmt::Display for DispatchError {
@@ -114,6 +116,7 @@ impl std::fmt::Display for DispatchError {
                 f,
                 "plan has {paged_attn} paged_attention and {paged_kv_write} paged_kv_write op(s) but run_step got no PoolMemory"
             ),
+            DispatchError::Gpu(e) => write!(f, "gpu matmul failed: {e}"),
             DispatchError::BackwardUnsupported { op } => {
                 write!(f, "backward op unsupported in run_backward_chain: {op}")
             }
@@ -747,6 +750,59 @@ pub unsafe fn dispatch_matmul_checked(
     map_status(status)
 }
 
+/// Matmul trên GPU, không ngưỡng kích thước và không lùi về CPU. `Ok(false)`: lane gpu chưa bật
+/// hoặc ca GPU không nhận (không phải f32 2 chiều, chiều 0, vượt giới hạn thiết bị), chưa ghi
+/// gì. Kiểm tham số và mã lỗi như [`dispatch_matmul_checked`]. `max_work` là trần phép nhân-cộng
+/// mỗi lần submit (thường [`crate::gpu::DEFAULT_MAX_WORK`]).
+/// # Safety
+/// Như [`dispatch_matmul_checked`], không cần `ws`.
+pub unsafe fn dispatch_matmul_gpu_only(
+    out: &MllTensor,
+    a: &MllTensor,
+    b: &MllTensor,
+    forbidden: &[(usize, usize)],
+    max_work: u64,
+) -> Result<bool, DispatchError> {
+    use crate::ffi::{MLL_E_UNSUPPORTED, MLL_OK};
+    check_descriptors_outside(&[out, a, b], forbidden)?;
+    // SAFETY: tiền điều kiện của hàm này.
+    match unsafe { crate::gpu::matmul(out, a, b, max_work) } {
+        None | Some((MLL_E_UNSUPPORTED, None)) => Ok(false),
+        Some((MLL_OK, _)) => Ok(true),
+        Some((_, Some(e))) => Err(DispatchError::Gpu(e)),
+        Some((status, None)) => map_status(status).map(|()| true),
+    }
+}
+
+/// Matmul của lane gpu: f32 2 chiều đủ lớn ([`crate::gpu::offloads`]) chạy trên GPU, còn lại đi
+/// [`dispatch_matmul_checked`]. Lane gpu chưa bật thì y hệt [`dispatch_matmul_checked`].
+/// # Safety
+/// Như [`dispatch_matmul_checked`].
+pub unsafe fn dispatch_matmul_gpu_checked(
+    out: &MllTensor,
+    a: &MllTensor,
+    b: &MllTensor,
+    forbidden: &[(usize, usize)],
+    ws: *mut c_void,
+    ws_bytes: usize,
+) -> Result<(), DispatchError> {
+    let f32_2d = |t: &MllTensor| t.ndim == 2 && t.dtype == DType::F32.code();
+    if crate::gpu::device().is_some()
+        && f32_2d(out)
+        && f32_2d(a)
+        && f32_2d(b)
+        && crate::gpu::offloads(a.shape[0], b.shape[1], a.shape[1])
+        // SAFETY: tiền điều kiện của hàm này.
+        && unsafe {
+            dispatch_matmul_gpu_only(out, a, b, forbidden, crate::gpu::DEFAULT_MAX_WORK)
+        }?
+    {
+        return Ok(());
+    }
+    // SAFETY: tiền điều kiện của hàm này.
+    unsafe { dispatch_matmul_checked(out, a, b, forbidden, ws, ws_bytes) }
+}
+
 /// Matmul đường fast tự viết (AVX2), đối tác của [`dispatch_matmul_checked`]:
 /// cùng kiểm descriptor/workspace như mẫu, chỉ thay cặp symbol
 /// `*_workspace`/kernel sang đường fast. Không cổng BLAS vì đường tự viết
@@ -867,8 +923,9 @@ unsafe fn dispatch_matmul_autocast_out_checked(
     // SAFETY (hai khối trong `direct`): tiền điều kiện của wrapper matmul là tiền điều kiện
     // của hàm này; `direct` chỉ được gọi trong hàm.
     let direct = |ws: *mut c_void, ws_bytes: usize, out: &MllTensor| match route {
+        // Route Blas là route của lane ref và lane gpu; lane gpu tự quyết từng lời gọi.
         mll_core::plan::types::MatmulRoute::Blas => unsafe {
-            dispatch_matmul_checked(out, a, b, forbidden, ws, ws_bytes)
+            dispatch_matmul_gpu_checked(out, a, b, forbidden, ws, ws_bytes)
         },
         mll_core::plan::types::MatmulRoute::Own
         | mll_core::plan::types::MatmulRoute::OwnBatched => unsafe {

@@ -305,10 +305,11 @@ fn registered_has_all_spec_codes_distinct() {
     // Thay cho 17 hàng cũ chỉ có mã init+U-0101. +4 mã đã cấp
     // (N-0041, N-0042, X-0241, X-0242) = 60 hàng; +2 mã dữ liệu
     // (D-0405 tok, D-0406 checkpoint) = 62 hàng; +U-0206 khai báo cấu hình = 63;
-    // +U-0102 cú pháp, +N-0043 chưa hạ được = 65; +D-0407 file chương trình, báo cáo = 66.
-    assert_eq!(REGISTERED.len(), 66);
+    // +U-0102 cú pháp, +N-0043 chưa hạ được = 65; +D-0407 file chương trình, báo cáo = 66;
+    // +N-0044 lane gpu = 67.
+    assert_eq!(REGISTERED.len(), 67);
     let texts: HashSet<String> = REGISTERED.iter().map(|r| r.code.to_string()).collect();
-    assert_eq!(texts.len(), 66, "mã trùng trong REGISTERED");
+    assert_eq!(texts.len(), 67, "mã trùng trong REGISTERED");
     for (prefix, number) in SIXTEEN_REGISTERED {
         let code = Code::new(prefix, number).expect("số hiệu trong 0..=9999");
         assert!(
@@ -389,8 +390,8 @@ fn codes_constants_render_as_display_text() {
 #[test]
 fn unregistered_codes_lookup_none() {
     // N-0039/D-0404 đã được cấp từ trước; U-0307 và mã mẫu chưa cấp.
-    // N-0041/N-0042/X-0241/X-0242 đã cấp nên và N-0043 cũng vậy, nên mã mẫu chưa cấp là N-0044.
-    for (prefix, number) in [(Prefix::U, 307), (Prefix::U, 305), (Prefix::N, 44)] {
+    // N-0041..N-0044, X-0241/X-0242 đã cấp, nên mã mẫu chưa cấp là N-0045.
+    for (prefix, number) in [(Prefix::U, 307), (Prefix::U, 305), (Prefix::N, 45)] {
         let code = Code::new(prefix, number).expect("số hiệu trong 0..=9999");
         assert!(lookup(code).is_none(), "{code} không được đăng ký");
     }

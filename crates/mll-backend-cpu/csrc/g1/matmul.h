@@ -272,6 +272,17 @@ mll_status mll_matmul_exec_planned_internal(const void *plan_buf, void *ws, size
 size_t mll_matmul_plan_size_internal(void);
 
 /*
+ * INTERNAL (chỉ gpu/vk_matmul.c gọi, không gắn MLL_API): chạy đúng các bước kiểm của mll_matmul
+ * (bản chụp descriptor, shape, dtype, data, khoảng byte, alias, layout, căn lề) mà không ghi byte
+ * nào. Ca GPU nhận được (f32, out/a/b đều 2 chiều, M, N, K > 0): MLL_OK và ghi M, N, K. Ca hợp lệ
+ * khác (dtype khác f32, có batch hoặc 1 chiều, có chiều bằng 0): MLL_E_UNSUPPORTED. Ca mll_matmul
+ * từ chối trả đúng mã của nó; riêng dtype khác f32 trả MLL_E_UNSUPPORTED để bên gọi giao cho CPU.
+ */
+mll_status mll_matmul_check_2d_f32_internal(const mll_tensor *out, const mll_tensor *a,
+                                            const mll_tensor *b, int64_t *m, int64_t *n,
+                                            int64_t *k);
+
+/*
  * Đường nhanh mll_matmul_avx2: cùng chữ ký DPS, cùng tập layout nhận và cùng thứ tự
  * kiểm/mã lỗi với mll_matmul ở trên; khai báo ở header của op, định nghĩa ở
  * fast/avx2/matmul.c. Không có symbol prepacked (mll_pack_b_avx2 /

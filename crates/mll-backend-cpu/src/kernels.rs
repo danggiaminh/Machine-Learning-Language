@@ -1254,3 +1254,23 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 }
+
+// ---- Làn gpu (csrc/gpu), chỉ khi build tìm thấy libvulkan ----
+#[cfg(mll_vulkan)]
+unsafe extern "C" {
+    pub fn mll_vk_ctx_size() -> usize;
+    pub fn mll_vk_ctx_init(
+        ctx: *mut c_void,
+        ctx_bytes: usize,
+        info: *mut crate::ffi::MllVkInfo,
+        err: *mut crate::ffi::MllVkError,
+    ) -> MllStatus;
+    pub fn mll_vk_matmul(
+        ctx: *mut c_void,
+        out: *const MllTensor,
+        a: *const MllTensor,
+        b: *const MllTensor,
+        max_work: u64,
+        err: *mut crate::ffi::MllVkError,
+    ) -> MllStatus;
+}

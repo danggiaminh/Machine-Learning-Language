@@ -180,6 +180,7 @@ Cần có:
 - Rust 1.89 trở lên
 - GCC, make, git
 - OpenBLAS 0.3.29, bản một luồng dùng lõi Haswell
+- Không bắt buộc: Vulkan loader (`libvulkan.so.1`) và driver GPU, nếu muốn chạy [matmul trên GPU](#matmul-trên-gpu-vulkan-compute)
 
 mll kiểm đúng bản OpenBLAS này lúc khởi động và từ chối chạy với bản khác. Gói OpenBLAS của bản phân phối thường không khớp, nên hãy tự build theo hai bước dưới đây.
 
@@ -228,8 +229,63 @@ Lỗi trong chương trình `.mll` in mã ở dòng đầu và vị trí ở tr�
 ### Biến môi trường
 
 - `MLL_THREADS=N`: số luồng (1 là đơn luồng). Không đặt thì nhân ma trận ở làn `fast` dùng mọi lõi vật lý, phép tính từng phần tử trên tensor lớn dùng mọi luồng logic.
-- `MLL_KERNEL_PATH=ref|fast`: chọn làn kernel, mặc định `ref`. `ref` là làn chuẩn bit. `fast` dùng AVX2 và FMA, kết quả chỉ nằm trong dung sai so với `ref`.
+- `MLL_KERNEL_PATH=ref|fast|gpu`: chọn làn kernel, mặc định `ref`. `ref` là làn chuẩn bit. `fast` dùng AVX2 và FMA, `gpu` đưa matmul lớn lên GPU; kết quả của hai làn này chỉ nằm trong dung sai so với `ref`.
+- `MLL_VULKAN_DIR`: thư mục chứa `libvulkan.so.1`, dùng lúc build. Không đặt thì hỏi `ldconfig`.
 - `mll run --no-tensors`: in `...` thay cho giá trị tensor.
+
+## Matmul trên GPU (Vulkan compute)
+
+```sh
+MLL_KERNEL_PATH=gpu cargo run --release --bin mll -- run train.mll
+```
+
+mll gọi thẳng `libvulkan.so.1` qua FFI. Lúc build chỉ cần thư viện đó, không cần SDK; không tìm thấy thì build vẫn xong (kèm cảnh báo) và chọn `gpu` sẽ báo lỗi. Lúc chạy cần driver Vulkan của một GPU thật; bản Vulkan chạy trên CPU (llvmpipe) bị từ chối. Trên Fedora và RHEL, gói cần có là `vulkan-loader-devel` và `mesa-vulkan-drivers`.
+
+Làn `gpu` giống `ref`, trừ một điểm: matmul `@` f32 hai chiều chạy trên GPU khi M, K, N đều từ 128 trở lên và M·K·N từ 2²⁶ (khoảng 67 triệu). Matmul nhỏ hơn, matmul mỏng, kiểu khác f32, matmul trong `backward` và mọi phép tính khác chạy trên CPU. Cuối lượt chạy, stderr cho biết bao nhiêu matmul đã lên GPU:
+
+```
+gpu: 2 matmul call(s) on Intel(R) HD Graphics 520 (SKL GT2) (driver 26.1.1); other matmuls (small, thin, non-f32, backward) ran on the CPU
+```
+
+Không dùng được GPU thì mll dừng với `N-0044` (nêu thiếu gì) và không tự chuyển sang CPU; hãy chạy lại với `MLL_KERNEL_PATH=ref` hoặc `fast`. Không đủ bộ nhớ thì báo `R-0111`.
+
+Kết quả GPU không trùng bit với `ref`. Mỗi phần tử lệch không quá `2·K·2⁻²⁴·(|A|·|B|)`.
+
+### Tốc độ đã đo
+
+Intel HD Graphics 520, Mesa 26.1.1, CPU 2 lõi vật lý. Một matmul f32 vuông, so với OpenBLAS một luồng:
+
+| M = K = N | CPU | GPU |
+|---|---|---|
+| 256 | 1,3 ms | 2,8 ms (dưới ngưỡng, `gpu` chạy CPU) |
+| 512 | 13 ms | 6,4 ms |
+| 1024 | 100 ms | 47 ms |
+| 2048 | 693 ms | 326 ms |
+
+GPU tích hợp này **không nhanh hơn CPU dùng cả hai lõi**. Cả lượt `mll run` với 4 matmul 2048×2048: `ref` một luồng 3,1 s; `ref` với `MLL_THREADS=2` 1,7 s; `fast` 1,7 s; `gpu` 1,7 s. Ngưỡng 128 và 2²⁶ cũng chỉ đo trên máy này. GPU rời chưa được thử.
+
+### Sửa shader
+
+Shader ở `crates/mll-backend-cpu/csrc/gpu/shaders/matmul.comp`, bản SPIR-V đã biên dịch nằm trong `matmul_spv.h` nên build mll không cần trình biên dịch shader. Sửa shader thì sinh lại header (cần `glslangValidator`):
+
+```sh
+cd crates/mll-backend-cpu/csrc/gpu/shaders
+glslangValidator -V matmul.comp --vn mll_matmul_spv -o matmul_spv.h
+```
+
+## Backend
+
+| Backend | Trạng thái | Đã kiểm với |
+|---|---|---|
+| CPU: OpenBLAS và kernel C (`ref`, `fast`) | Đã hỗ trợ | OpenBLAS 0.3.29 |
+| Vulkan compute (`gpu`, chỉ matmul f32) | Đã hỗ trợ | Intel HD Graphics 520, driver ANV của Mesa 26.1.1 |
+| NVIDIA: CUDA Toolkit, CUDA Runtime, CUDA Driver API, cuBLAS, cuBLASLt, CUB, Thrust, cuDNN, cuFFT, cuRAND, cuSPARSE, cuSOLVER, NCCL, NVRTC, CUTLASS, Triton, FlashAttention | Chưa hiện thực, chưa kiểm | — |
+| AMD: ROCm, HIP, rocBLAS, hipBLASLt, MIOpen, hipCUB, rocPRIM, rocFFT, hipFFT, rocRAND, hipRAND, rocSPARSE, rocSOLVER, RCCL, Composable Kernel, hipRTC | Chưa hiện thực, chưa kiểm | — |
+| Intel: oneAPI, oneMKL, oneDNN, SYCL, Level Zero, Intel Compute Runtime, oneCCL, Intel MPI, Intel MKL, OpenCL | Chưa hiện thực, chưa kiểm | — |
+| Khác: XNNPACK, QNNPACK, FBGEMM, SLEEF, NNPACK, Eigen, OpenMP, Gloo | Chưa hiện thực, chưa kiểm | — |
+| Apple: Metal, Metal Performance Shaders, Accelerate | Chưa hiện thực, chưa kiểm | — |
+
+Backend chưa hiện thực thì không chọn được: `MLL_KERNEL_PATH` chỉ nhận `ref`, `fast`, `gpu`, giá trị khác báo `D-0404`. Thứ tự dự kiến làm tiếp là OpenCL, oneMKL/oneDNN, CUDA rồi ROCm; một dòng chỉ đổi thành "Đã hỗ trợ" sau khi đã chạy kiểm trên phần cứng thật.
 
 ## Build và test
 
@@ -243,6 +299,7 @@ tools/test_all.sh
 
 - `tools/build_all.sh` build workspace, biên dịch từng file C và kiểm symbol cấm.
 - `tools/test_all.sh` chạy toàn bộ test cargo.
+- Test GPU tự bỏ qua khi máy không có GPU. Đặt `MLL_REQUIRE_GPU=1` để thiếu GPU thành lỗi.
 
 Chạy test trực tiếp:
 
@@ -253,7 +310,7 @@ cargo test --workspace --features fault-injection --locked --no-fail-fast
 ## Cấu trúc
 
 - `crates/mll-core`: lexer, parser, type checker, planner, verifier, budget, autodiff, chẩn đoán, kế toán trang.
-- `crates/mll-backend-cpu`: kernel C trong `csrc/` (làn ref và làn fast AVX2), FFI, dispatcher, khởi tạo OpenBLAS, pool KV-cache.
+- `crates/mll-backend-cpu`: kernel C trong `csrc/` (làn ref và làn fast AVX2), FFI, dispatcher, khởi tạo OpenBLAS, pool KV-cache, matmul Vulkan (`csrc/gpu/`, `src/gpu.rs`).
 - `crates/mll-cli`: driver `mll`.
 - `stdlib/`: khai báo mẫu cho bộ nhớ và optimizer.
 - `tools/`: script build và test.
@@ -267,3 +324,4 @@ Khởi tạo OpenBLAS (`crates/mll-backend-cpu/src/blas_init.rs`) thay đổi tr
 - Gọi `blas_init::init` đúng một lần, trên luồng chính, khi tiến trình còn một luồng.
 - Trong lúc khởi tạo, SIGALRM được đặt về mặc định và có `alarm(10)`. Sau đó action cũ được khôi phục.
 - Sau khởi tạo, OpenBLAS giữ một vùng đệm khoảng 128 MiB.
+- `gpu::init` (chỉ cần khi dùng GPU) phải gọi sau `blas_init::init`, vì driver Vulkan sinh thêm luồng.

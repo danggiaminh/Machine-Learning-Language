@@ -1,0 +1,96 @@
+// C[m][n] = A[m][k] * B[k][n], f32.
+//
+// Đầu vào đã đóng gói (vk_matmul.c), đều hàng-chính: A là m hàng, mỗi hàng kq = ceil(k/4) vec4; B là
+// k hàng, mỗi hàng nq = ceil(n/4) vec4; phần thừa đệm 0. C là hàng-chính liền khối, không đệm.
+//
+// Một workgroup 4x4 tính một khối 16x16 của C, mỗi invocation giữ một ô 4x4 trong thanh ghi. Theo
+// từng đoạn 32 phần tử của K, workgroup nạp 16 hàng x 32 phần tử K của A và 32 hàng x 16 cột của B
+// vào shared memory rồi cộng dồn mat4(b) * a. Hàng ngoài M và phần tử K ngoài [k_begin, k_end) nạp
+// 0 ở cả hai phía, nên không sinh 0 * inf.
+//
+// Một phép nhân lớn được chia thành nhiều lần submit theo K (accumulate = 1 cộng tiếp vào C) và theo
+// hàng (row_begin .. row_end). k_begin là bội 32; k_end là k_begin cộng bội 32, hoặc k. Bên gọi bảo
+// đảm m*4*kq, k*4*nq, m*n < 2^31 nên chỉ số 32 bit không tràn.
+//
+// Sửa file này thì sinh lại header (chạy trong thư mục này):
+//   glslangValidator -V matmul.comp --vn mll_matmul_spv -o matmul_spv.h
+#version 450
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ABuf { vec4 a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BBuf { vec4 b[]; };
+layout(std430, set = 0, binding = 2) buffer CBuf { float c[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n;
+    uint k;
+    uint k_begin;
+    uint k_end;
+    uint row_begin;
+    uint row_end;
+    uint accumulate;
+} pc;
+
+// tile_a[hàng * 8 + t]: phần tử K 4t..4t+3 (của đoạn hiện tại) trên một hàng A.
+// tile_b[d * 4 + q]: 4 cột q của hàng B thứ d trong đoạn.
+shared vec4 tile_a[128];
+shared vec4 tile_b[128];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row0 = pc.row_begin + gl_WorkGroupID.y * 16u;
+    uint col0 = gl_WorkGroupID.x * 16u;
+    uint kq = (pc.k + 3u) / 4u;
+    uint nq = (pc.n + 3u) / 4u;
+    // 128 ô của mỗi khối chia cho 16 invocation: mỗi invocation nạp 8 vec4 của A và 8 của B.
+    uint slot = gl_LocalInvocationIndex * 8u;
+
+    // accR: hàng R của ô 4x4, mỗi thành phần một cột.
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    for (uint k0 = pc.k_begin; k0 < pc.k_end; k0 += 32u) {
+        barrier();
+        for (uint s = 0u; s < 8u; ++s) {
+            uint cell = slot + s;
+            uint row = row0 + cell / 8u;
+            uint kk = k0 + (cell % 8u) * 4u;
+            tile_a[cell] =
+                (row < pc.row_end && kk < pc.k_end) ? a[row * kq + (kk >> 2u)] : vec4(0.0);
+            uint kb = k0 + cell / 4u;
+            uint colq = col0 / 4u + cell % 4u;
+            tile_b[cell] = (kb < pc.k_end && colq < nq) ? b[kb * nq + colq] : vec4(0.0);
+        }
+        barrier();
+        for (uint t = 0u; t < 8u; ++t) {
+            vec4 a0 = tile_a[(ly * 4u + 0u) * 8u + t];
+            vec4 a1 = tile_a[(ly * 4u + 1u) * 8u + t];
+            vec4 a2 = tile_a[(ly * 4u + 2u) * 8u + t];
+            vec4 a3 = tile_a[(ly * 4u + 3u) * 8u + t];
+            // Cột j của bk là 4 cột kết quả nhân với phần tử K thứ 4t + j.
+            mat4 bk = mat4(tile_b[(t * 4u + 0u) * 4u + lx], tile_b[(t * 4u + 1u) * 4u + lx],
+                           tile_b[(t * 4u + 2u) * 4u + lx], tile_b[(t * 4u + 3u) * 4u + lx]);
+            acc0 += bk * a0;
+            acc1 += bk * a1;
+            acc2 += bk * a2;
+            acc3 += bk * a3;
+        }
+    }
+
+    uint row = row0 + ly * 4u;
+    uint col = col0 + lx * 4u;
+    for (uint i = 0u; i < 4u; ++i) {
+        vec4 acc = i == 0u ? acc0 : (i == 1u ? acc1 : (i == 2u ? acc2 : acc3));
+        for (uint j = 0u; j < 4u; ++j) {
+            if (row + i < pc.row_end && col + j < pc.n) {
+                uint at = (row + i) * pc.n + col + j;
+                c[at] = pc.accumulate != 0u ? c[at] + acc[j] : acc[j];
+            }
+        }
+    }
+}

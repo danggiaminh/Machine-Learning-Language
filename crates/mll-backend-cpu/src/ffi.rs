@@ -62,3 +62,24 @@ pub mod raw {
         pub fn mll_abi_bf16_to_f32(b: u16) -> f32;
     }
 }
+
+/// Lỗi Vulkan của `csrc/gpu/vk_matmul.h`: giai đoạn (`MLL_VK_STAGE_*`), `VkResult`, byte xin.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MllVkError {
+    pub stage: i32,
+    pub vk_result: i32,
+    pub bytes: u64,
+}
+
+/// Thiết bị Vulkan đã chọn (`mll_vk_info` của `csrc/gpu/vk_matmul.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MllVkInfo {
+    pub api_version: u32,
+    pub driver_version: u32,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    /// Chuỗi C kết thúc bằng 0.
+    pub device_name: [u8; 256],
+}

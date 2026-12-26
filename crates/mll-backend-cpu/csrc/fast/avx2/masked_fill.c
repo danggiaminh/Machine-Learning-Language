@@ -8,6 +8,7 @@
 #include "g2/masked_fill.h"
 
 #include <float.h>
+#include <string.h>
 
 #include <immintrin.h>
 
@@ -56,11 +57,14 @@ typedef struct mf_value {
 
 
 /* ---- Véc hoá hàng unit-stride ----
- * Chỉ khi so == sx == sm == 1. Mask byte khác 0 là true: mở rộng 8 byte
- * thành mặt nạ laneturn 0xFF/0x00 cho blendv epi8/epi32/epi64. Chỉ chép
- * bit (blend trên mẫu bit nguyên), không load/store số thực. */
-static __m256i mf_mask8_epi8(const uint8_t *m) {
-    __m128i v = _mm_loadl_epi64((const __m128i *)m);
+ * Chỉ khi so == sx == sm == 1. Mask byte khác 0 là true: mở rộng 4 byte
+ * thành mặt nạ lane 0xFF/0x00 cho blendv epi8/epi32/epi64. Chỉ chép
+ * bit (blend trên mẫu bit nguyên), không load/store số thực. Chỉ đọc đúng
+ * 4 byte mask của nhóm (không đọc quá n): mask có thể kết thúc ở cuối trang. */
+static __m256i mf_mask4_epi8(const uint8_t *m) {
+    uint32_t w;
+    memcpy(&w, m, 4);
+    __m128i v = _mm_cvtsi32_si128((int)w);
     __m256i z = _mm256_cvtepu8_epi64(v);
     return _mm256_cmpgt_epi64(z, _mm256_setzero_si256());
 }
@@ -68,7 +72,7 @@ static void mf_row8_vec(uint64_t *restrict o, const uint64_t *x, const uint8_t *
     __m256i vv = _mm256_set1_epi64x((long long)v);
     int64_t i = 0;
     for (; i + 4 <= n; i += 4) {
-        __m256i mm = mf_mask8_epi8(m + i);
+        __m256i mm = mf_mask4_epi8(m + i);
         __m256i xm = _mm256_blendv_epi8(_mm256_loadu_si256((const __m256i *)(x + i)), vv, mm);
         _mm256_storeu_si256((__m256i *)(o + i), xm);
     }

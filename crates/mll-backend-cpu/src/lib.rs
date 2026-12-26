@@ -3,6 +3,7 @@ pub mod blas_init;
 pub mod cpu_features;
 pub mod dispatch;
 pub mod ffi;
+pub mod gpu;
 pub mod kernels;
 pub mod mem_query;
 pub mod paged_pool;

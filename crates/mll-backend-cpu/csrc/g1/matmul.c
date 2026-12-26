@@ -1072,6 +1072,42 @@ MLL_API mll_status mll_matmul_rows(const mll_tensor *out, const mll_tensor *a, c
     return MLL_OK;
 }
 
+/* Cổng kiểm của làn gpu (hợp đồng ở matmul.h): kiểm như mll_matmul, không ghi byte nào. */
+mll_status mll_matmul_check_2d_f32_internal(const mll_tensor *out, const mll_tensor *a,
+                                            const mll_tensor *b, int64_t *m, int64_t *n,
+                                            int64_t *k) {
+    mll_tensor out_snap;
+    mll_tensor a_snap;
+    mll_tensor b_snap;
+    mm_plan p;
+    mll_status st;
+
+    if (m == NULL || n == NULL || k == NULL) {
+        return MLL_E_ARG;
+    }
+    out = mm_snapshot(out, &out_snap);
+    a = mm_snapshot(a, &a_snap);
+    b = mm_snapshot(b, &b_snap);
+
+    st = mm_plan_shape(out, a, b, &p);
+    if (st != MLL_OK) {
+        return st;
+    }
+    /* f32 cần 0 byte ws; bf16/f16 bị loại bên dưới nên E_WORKSPACE ở đó cũng là loại. */
+    st = mm_exec_check(&p, out, a, b, NULL, 0);
+    if (st != MLL_OK) {
+        return p.dtype == MLL_F32 ? st : MLL_E_UNSUPPORTED;
+    }
+    if (p.kind != MM_GEMM || p.dtype != MLL_F32 || out->ndim != 2 || a->ndim != 2 ||
+        b->ndim != 2) {
+        return MLL_E_UNSUPPORTED;
+    }
+    *m = p.m;
+    *n = p.n;
+    *k = p.k;
+    return MLL_OK;
+}
+
 /*
  * Đường planned-exec nội bộ cho g6 (khai báo và tiền điều kiện ở matmul.h,
  * khối INTERNAL): snapshot 3 descriptor vào trong mm_plan, plan shape (+ layout

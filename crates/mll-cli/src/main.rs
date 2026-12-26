@@ -1929,6 +1929,16 @@ fn run_program(
         ));
     }
 
+    // Lane gpu: Vulkan init SAU init OpenBLAS (driver sinh luồng, còn OpenBLAS đòi
+    // một luồng). Không dùng được thì dừng ở đây, không lùi về CPU.
+    let gpu_device = if prepared.gpu {
+        let device = mll_backend_cpu::gpu::init()
+            .map_err(|e| DriverFailure::new(e.code(), format!("MLL_KERNEL_PATH=gpu: {e}"), true))?;
+        Some(device)
+    } else {
+        None
+    };
+
     let pool_cfg = paged_config_for(lowered.infer_decode.as_ref());
 
     // Mở session: cổng BLAS -> query đúng một lần trên
@@ -1945,7 +1955,10 @@ fn run_program(
         &query,
         &blocks,
         mll_core::plan::CPU_FIXED_OVERHEAD_BYTES
-            .saturating_mul(blas_init::openblas_regions().max(1)),
+            .saturating_mul(blas_init::openblas_regions().max(1))
+            // Bộ nhớ thiết bị của matmul lớn nhất lên GPU (0 ngoài lane gpu); GPU
+            // tích hợp lấy nó từ RAM hệ thống.
+            .saturating_add(prepared.gpu_device_bytes),
         || {
             reserved_arena = arena::AlignedArena::zeroed(arena_len, arena_align);
             Ok(())
@@ -1983,6 +1996,14 @@ fn run_program(
         #[cfg(feature = "fault-injection")]
         inject,
     )?;
+    if let Some(device) = gpu_device {
+        note(&format!(
+            "gpu: {} matmul call(s) on {} (driver {}); other matmuls (small, thin, non-f32, backward) ran on the CPU",
+            mll_backend_cpu::gpu::matmul_calls(),
+            device.name,
+            device.driver()
+        ));
+    }
     // Cảnh báo cũng có thể chứa tên nội bộ: bỏ dấu như báo cáo.
     for warning in &lowered.warnings {
         note(&versions::display(warning));
@@ -4608,12 +4629,19 @@ fn driver_failure_from_dispatch(e: DispatchError) -> DriverFailure {
             format!("backward op {op} is not supported by this runner"),
             false,
         ),
+        DispatchError::Gpu(e) => {
+            DriverFailure::new(e.code(), format!("gpu matmul failed: {e}"), true)
+        }
     }
 }
 
 /// Kết quả biên dịch tối thiểu: plan đã qua verify/budget, sẵn sàng mở
 /// session (chỉ sau bước này driver mới init backend và query).
 struct PreparedPlan {
+    /// `MLL_KERNEL_PATH=gpu`.
+    gpu: bool,
+    /// Byte bộ nhớ thiết bị của matmul lớn nhất lên GPU (0 ngoài lane gpu).
+    gpu_device_bytes: u64,
     calls_snapshot: Vec<LoweredCall>,
     /// Vị trí của câu sinh ra từng phần tử của `calls_snapshot`.
     call_spans: Vec<Span>,
@@ -4846,20 +4874,23 @@ fn plan_wants_blas_pair(prepared: &PreparedPlan) -> bool {
     per_run.saturating_mul(prepared.run_count_hint.max(1)) >= BLAS_PAIR_PROGRAM_MIN_WORK
 }
 
-/// Đọc `MLL_KERNEL_PATH` (ref/fast, thiếu mặc định ref — giữ hành vi cũ).
-/// Giá trị lạ là lỗi startup D-0404, không âm thầm rơi về ref
+/// Đọc `MLL_KERNEL_PATH` (ref/fast/gpu, thiếu mặc định ref — giữ hành vi cũ).
+/// Trả đường kernel của planner và cờ lane gpu: `gpu` lập kế hoạch như `ref`,
+/// chỉ matmul lên GPU (init sau backend CPU; không dùng được là N-0044, không
+/// lùi về CPU). Giá trị lạ là lỗi startup D-0404, không âm thầm rơi về ref
 /// (trước đây CLI hardcode Ref nên đường fast không
 /// tới được runtime qua CLI). `fast` trên máy thiếu AVX2, FMA hay F16C là
 /// N-0039: kernel lane fast sẽ SIGILL, và cũng không lùi về ref.
-fn kernel_path_from_env() -> Result<KernelPath, DriverFailure> {
+fn kernel_path_from_env() -> Result<(KernelPath, bool), DriverFailure> {
     // `var_os`: giá trị không phải UTF-8 cũng là giá trị lạ, không phải vắng.
     let Some(value) = std::env::var_os("MLL_KERNEL_PATH") else {
-        return Ok(KernelPath::Ref);
+        return Ok((KernelPath::Ref, false));
     };
     match value.to_str() {
-        Some("ref") => Ok(KernelPath::Ref),
+        Some("ref") => Ok((KernelPath::Ref, false)),
+        Some("gpu") => Ok((KernelPath::Ref, true)),
         Some("fast") => match mll_backend_cpu::cpu_features::check_fast_cpu() {
-            Ok(()) => Ok(KernelPath::Fast),
+            Ok(()) => Ok((KernelPath::Fast, false)),
             Err(missing) => Err(DriverFailure::new(
                 codes::consts::N_0039,
                 format!(
@@ -4871,7 +4902,7 @@ fn kernel_path_from_env() -> Result<KernelPath, DriverFailure> {
         },
         _ => Err(DriverFailure::new(
             codes::consts::D_0404,
-            format!("invalid MLL_KERNEL_PATH={value:?}: expected ref or fast"),
+            format!("invalid MLL_KERNEL_PATH={value:?}: expected ref, fast or gpu"),
             true,
         )),
     }

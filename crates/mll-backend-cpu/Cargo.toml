@@ -51,3 +51,8 @@ harness = false
 name = "backward_chain_ops"
 path = "tests/backward_chain_ops.rs"
 harness = false
+
+[[test]]
+name = "gpu_matmul"
+path = "tests/gpu_matmul.rs"
+harness = false

@@ -80,7 +80,7 @@ fn prepare_with(
     let mut tensors = TensorTable::of_program(lowered);
     check_checkpoint_slots(lowered, &tensors.shapes)?;
     let prewritten = extend_liveness(lowered, &mut tensors.specs);
-    let input = session_plan_input(lowered)?;
+    let (input, gpu) = session_plan_input(lowered)?;
     let mut call_specs = CallSpecs::of_calls(calls, &lowered.call_spans)?;
     let mut infer_decode = lowered.infer_decode.clone();
     let mut block_bindings = Vec::new();
@@ -140,6 +140,12 @@ fn prepare_with(
                 .max(1),
         ),
         threads,
+        gpu,
+        gpu_device_bytes: if gpu {
+            gpu_device_bytes(&call_specs.matmuls)
+        } else {
+            0
+        },
         calls_snapshot: calls.to_vec(),
         call_spans: lowered.call_spans.clone(),
         backward: lowered.backward.clone(),
@@ -792,9 +798,22 @@ fn extend_liveness(lowered: &LoweredProgram, specs: &mut [TensorSpec]) -> HashSe
     prewritten
 }
 
+/// Byte bộ nhớ thiết bị lớn nhất một matmul 4 byte/phần tử đủ lớn để lên GPU cần (0 khi không
+/// có). Matmul bf16/f16 chạy CPU nên ước này không thiếu.
+fn gpu_device_bytes(matmuls: &[MatmulCallSpec]) -> u64 {
+    let dim = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    matmuls
+        .iter()
+        .filter(|mm| mm.a.element_size_bytes == 4)
+        .filter(|mm| mll_backend_cpu::gpu::offloads(dim(mm.a.rows), dim(mm.b.cols), dim(mm.a.cols)))
+        .map(|mm| mll_backend_cpu::gpu::matmul_device_bytes(mm.a.rows, mm.a.cols, mm.b.cols))
+        .max()
+        .unwrap_or(0)
+}
+
 /// Đầu vào của planner: cấu hình từ khối `memory:` đã kiểm tổ hợp, đường kernel
-/// theo `MLL_KERNEL_PATH`.
-fn session_plan_input(lowered: &LoweredProgram) -> Result<SessionPlanInput, DriverFailure> {
+/// theo `MLL_KERNEL_PATH` (kèm cờ lane gpu).
+fn session_plan_input(lowered: &LoweredProgram) -> Result<(SessionPlanInput, bool), DriverFailure> {
     let mut config = plan_config_for(lowered.memory.as_ref());
     // Thang loss của TrainMemory (None khi không có).
     config.loss_scale = lowered.loss_scale;
@@ -805,15 +824,16 @@ fn session_plan_input(lowered: &LoweredProgram) -> Result<SessionPlanInput, Driv
     // Backward của matmul đọc lại bản copy đầu vào sau forward: giữ sống
     // chúng tới op cuối của step khi chương trình có `backward`.
     config.retain_matmul_copies = lowered.backward.is_some();
+    let (kernel_path, gpu) = kernel_path_from_env()?;
     let input = SessionPlanInput {
         config,
-        kernel_path: kernel_path_from_env()?,
+        kernel_path,
         thread_count: 1,
     };
     // Planner không gọi `validate_plan_config` (chỉ căn lề/autocast): kiểm
     // tổ hợp cấu hình trước khi lập plan; `check_budget` dưới kiểm lại.
     validate_plan_config(&input.config).map_err(|e| budget_failure(&e))?;
-    Ok(input)
+    Ok((input, gpu))
 }
 
 /// Spec lời gọi cho planner, mỗi loại op một danh sách theo thứ tự `op_index`;

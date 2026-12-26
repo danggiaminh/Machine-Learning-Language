@@ -133,6 +133,7 @@ pub mod consts {
     pub const N_0042: Code = reg(Prefix::N, 42);
     // Chương trình đúng ngôn ngữ nhưng `mll run` chưa hạ được.
     pub const N_0043: Code = reg(Prefix::N, 43);
+    pub const N_0044: Code = reg(Prefix::N, 44);
 
     // Nội bộ / hợp đồng: họ X-xxxx.
     pub const X_0007: Code = reg(Prefix::X, 7);
@@ -411,6 +412,11 @@ pub const REGISTERED: &[Registered] = &[
         consts::N_0043,
         Phase::Compile,
         "valid program form that `mll run` does not lower or plan yet",
+    ),
+    r(
+        consts::N_0044,
+        Phase::Runtime,
+        "MLL_KERNEL_PATH=gpu but Vulkan compute is unavailable or failed (not built in, no GPU, or a Vulkan call failed)",
     ),
     r(
         consts::X_0007,

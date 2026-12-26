@@ -80,7 +80,8 @@ static void em_row_gather4_vec(const uint32_t *w, uint32_t *o, int64_t n, int sw
     int64_t v = 0;
     __m256i idx = _mm256_setr_epi32(0, sw, 2 * sw, 3 * sw, 4 * sw, 5 * sw, 6 * sw, 7 * sw);
     for (; v + 8 <= n; v += 8)
-        _mm256_storeu_si256((__m256i *)(o + v), _mm256_i32gather_epi32((const int32_t *)(w + v), idx, 4));
+        _mm256_storeu_si256((__m256i *)(o + v),
+                            _mm256_i32gather_epi32((const int32_t *)(w + v * sw), idx, 4));
     for (; v < n; ++v) o[v] = w[v * sw];
 }
 

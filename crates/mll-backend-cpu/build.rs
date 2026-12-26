@@ -21,6 +21,11 @@
 //!
 //! `cargo:rustc-link-arg` applies only to targets linked by this package (tests, examples,
 //! binaries), not to crates that depend on it.
+//!
+//! Vulkan (lane `gpu`, `csrc/gpu/vk_matmul.c`, which declares the API itself; no SDK needed):
+//! `libvulkan.so.1` is found like OpenBLAS (`$MLL_VULKAN_DIR`, else `ldconfig -p`). Found: cfg
+//! `mll_vulkan` and `-l:libvulkan.so.1` for this crate and its dependents. Not found (and the
+//! variable unset): a warning, and the crate is built without the lane (`src/gpu.rs` says so).
 
 use std::collections::BTreeMap;
 use std::env;
@@ -30,6 +35,9 @@ use std::process::Command;
 
 /// Runtime soname of OpenBLAS with the LP64 interface (32-bit `blasint`).
 const OPENBLAS_SONAME: &str = "libopenblas.so.0";
+
+/// Runtime soname of the Vulkan loader.
+const VULKAN_SONAME: &str = "libvulkan.so.1";
 
 /// `cflags.txt`/`cflags-fast.txt` format, shared with `tools/build_all.sh` and
 /// the kernel test harness: one flag per line, surrounding whitespace trimmed,
@@ -101,11 +109,11 @@ fn ldconfig_arch_tag() -> Option<&'static str> {
     }
 }
 
-/// Directory of the first `libopenblas.so.0 (<flags>) => <path>` line of `ldconfig -p`
-/// output whose flags contain `arch_tag` (any flags when `None`) and whose path is a file.
-fn parse_ldconfig(text: &str, arch_tag: Option<&str>) -> Option<PathBuf> {
+/// Directory of the first `<soname> (<flags>) => <path>` line of `ldconfig -p` output whose
+/// flags contain `arch_tag` (any flags when `None`) and whose path is a file.
+fn parse_ldconfig(text: &str, soname: &str, arch_tag: Option<&str>) -> Option<PathBuf> {
     for line in text.lines() {
-        let Some(rest) = line.trim_start().strip_prefix(OPENBLAS_SONAME) else {
+        let Some(rest) = line.trim_start().strip_prefix(soname) else {
             continue;
         };
         // Exact soname only: the next char must be whitespace (rejects `libopenblas.so.0.3`).
@@ -129,25 +137,27 @@ fn parse_ldconfig(text: &str, arch_tag: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-/// Directory passed as `-L` for `-l:libopenblas.so.0` (lookup order in the module docs).
-fn find_openblas_dir() -> PathBuf {
-    if let Some(value) = env::var_os("MLL_OPENBLAS_DIR").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(value);
-        if !dir.is_absolute() {
-            panic!(
-                "mll build.rs: MLL_OPENBLAS_DIR={} must be an absolute path",
-                dir.display()
-            );
-        }
-        if !dir.join(OPENBLAS_SONAME).is_file() {
-            panic!(
-                "mll build.rs: MLL_OPENBLAS_DIR={} does not contain {OPENBLAS_SONAME}",
-                dir.display()
-            );
-        }
-        return dir;
+/// `$<var>` when set and non-empty: an absolute directory that contains `soname`, else panic.
+fn dir_from_env(var: &str, soname: &str) -> Option<PathBuf> {
+    let value = env::var_os(var).filter(|v| !v.is_empty())?;
+    let dir = PathBuf::from(value);
+    if !dir.is_absolute() {
+        panic!(
+            "mll build.rs: {var}={} must be an absolute path",
+            dir.display()
+        );
     }
+    if !dir.join(soname).is_file() {
+        panic!(
+            "mll build.rs: {var}={} does not contain {soname}",
+            dir.display()
+        );
+    }
+    Some(dir)
+}
 
+/// Directory of `soname` in the `ldconfig -p` cache, or the reasons it was not found.
+fn dir_from_ldconfig(soname: &str) -> Result<PathBuf, String> {
     let arch_tag = ldconfig_arch_tag();
     let mut tried = Vec::new();
     // `ldconfig` can be outside PATH for non-root users (/usr/sbin); all of them read the
@@ -156,11 +166,11 @@ fn find_openblas_dir() -> PathBuf {
         match Command::new(tool).arg("-p").output() {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(dir) = parse_ldconfig(&text, arch_tag) {
-                    return dir;
+                if let Some(dir) = parse_ldconfig(&text, soname, arch_tag) {
+                    return Ok(dir);
                 }
                 tried.push(format!(
-                    "`{tool} -p` has no '{OPENBLAS_SONAME} (...) => <existing file>' entry \
+                    "`{tool} -p` has no '{soname} (...) => <existing file>' entry \
                      (arch tag {arch_tag:?})"
                 ));
                 break;
@@ -169,12 +179,39 @@ fn find_openblas_dir() -> PathBuf {
             Err(e) => tried.push(format!("`{tool} -p` could not run: {e}")),
         }
     }
-    panic!(
-        "mll build.rs: cannot locate {OPENBLAS_SONAME} (cblas_sgemm/cblas_dgemm for \
-         csrc/g1/matmul.c):\n{}\nInstall OpenBLAS, or set MLL_OPENBLAS_DIR to the absolute \
-         directory that contains {OPENBLAS_SONAME}.",
-        tried.join("\n")
-    );
+    Err(tried.join("\n"))
+}
+
+/// Directory passed as `-L` for `-l:libopenblas.so.0` (lookup order in the module docs).
+fn find_openblas_dir() -> PathBuf {
+    if let Some(dir) = dir_from_env("MLL_OPENBLAS_DIR", OPENBLAS_SONAME) {
+        return dir;
+    }
+    dir_from_ldconfig(OPENBLAS_SONAME).unwrap_or_else(|tried| {
+        panic!(
+            "mll build.rs: cannot locate {OPENBLAS_SONAME} (cblas_sgemm/cblas_dgemm for \
+             csrc/g1/matmul.c):\n{tried}\nInstall OpenBLAS, or set MLL_OPENBLAS_DIR to the \
+             absolute directory that contains {OPENBLAS_SONAME}."
+        )
+    })
+}
+
+/// Directory of the Vulkan loader, `None` when the machine has none (lane `gpu` not built).
+fn find_vulkan_dir() -> Option<PathBuf> {
+    if let Some(dir) = dir_from_env("MLL_VULKAN_DIR", VULKAN_SONAME) {
+        return Some(dir);
+    }
+    match dir_from_ldconfig(VULKAN_SONAME) {
+        Ok(dir) => Some(dir),
+        Err(tried) => {
+            println!(
+                "cargo:warning=mll: {VULKAN_SONAME} not found, building without the GPU lane \
+                 (MLL_KERNEL_PATH=gpu): {}",
+                tried.replace('\n', "; ")
+            );
+            None
+        }
+    }
 }
 
 /// Whether `name` is a forbidden undefined symbol, mirroring `FORBIDDEN_RE`
@@ -308,6 +345,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MLL_CC");
     println!("cargo:rerun-if-env-changed=MLL_OPENBLAS_DIR");
     println!("cargo:rerun-if-env-changed=MLL_NM");
+    println!("cargo:rerun-if-env-changed=MLL_VULKAN_DIR");
+    println!("cargo:rustc-check-cfg=cfg(mll_vulkan)");
 
     // Fail before compiling any C when OpenBLAS cannot be found.
     let openblas_dir = find_openblas_dir();
@@ -424,4 +463,16 @@ fn main() {
     // `-l:` takes the soname verbatim, since no `libopenblas.so` dev symlink exists.
     println!("cargo:rustc-link-search=native={}", openblas_dir.display());
     println!("cargo:rustc-link-arg=-l:{OPENBLAS_SONAME}");
+
+    // `rustc-link-lib` (not `rustc-link-arg`) so that dependents (mll-cli) link it too; it
+    // follows the static kernel library that references it.
+    if let Some(dir) = find_vulkan_dir() {
+        let lib = dir.join(VULKAN_SONAME);
+        if lib.exists() {
+            println!("cargo:rerun-if-changed={}", lib.display());
+        }
+        println!("cargo:rustc-cfg=mll_vulkan");
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=dylib:+verbatim={VULKAN_SONAME}");
+    }
 }
