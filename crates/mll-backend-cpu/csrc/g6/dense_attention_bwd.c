@@ -9,6 +9,7 @@
  * toàn cục hay static ghi được.
  */
 #include "dense_attention_bwd.h"
+#include "../g3/attention_sse.h"
 
 #include <float.h>
 #include <math.h>
@@ -540,6 +541,72 @@ static void dab_row_f64(const double *qa, const double *kb, const double *vb,
     }
 }
 
+#if defined(__SSE2__)
+/* ---- Đường SSE cho f32 liền khối theo chiều D (xem attention_sse.h) ---- */
+
+static void dab_row_f32_sse(const float *qi, const float *k, const float *v, const float *goi,
+                            float *gqi, float *acc_k, float *acc_v, float *cache_s,
+                            float *cache_a, int64_t Sseen, int64_t D, int64_t sk0, int64_t sv0,
+                            float sc) {
+    float m;
+    float z = 0.0f;
+    float delta = 0.0f;
+    int64_t j;
+    int64_t d;
+
+    for (j = 0; j + 4 <= Sseen; j += 4) {
+        __m128 t = mll_att_dot4(qi, k + j * sk0, sk0, D);
+        _mm_storeu_ps(cache_s + j, _mm_mul_ps(_mm_set1_ps(sc), t));
+    }
+    for (; j < Sseen; ++j) cache_s[j] = sc * mll_att_dot1(qi, k + j * sk0, D);
+    /* Max như dab_row_f32: dừng ở NaN đầu tiên từ j = 1, các ô sau về 0. */
+    m = cache_s[0];
+    for (j = 1; j < Sseen; ++j) {
+        float s = cache_s[j];
+        if (s != s) {
+            m = s;
+            for (++j; j < Sseen; ++j) cache_s[j] = 0.0f;
+            break;
+        }
+        if (s > m) m = s;
+    }
+    for (j = 0; j < Sseen; ++j) {
+        float u = cache_s[j] - m;
+        float e = expf(u);
+        cache_s[j] = e;
+        z = z + e;
+    }
+    for (d = 0; d < D; ++d) cache_a[d] = 0.0f;
+    for (j = 0; j < Sseen; ++j) mll_att_axpy(cache_a, cache_s[j], v + j * sv0, D);
+    for (d = 0; d < D; ++d) {
+        float outd = cache_a[d] / z;
+        float term = goi[d] * outd;
+        delta = delta + term;
+    }
+    for (d = 0; d < D; ++d) cache_a[d] = 0.0f;
+    for (j = 0; j < Sseen; j += 4) {
+        float dj[4];
+        int64_t n = Sseen - j < 4 ? Sseen - j : 4;
+        int64_t l;
+        /* dj chỉ đọc grad_out và v, không đọc ô nào đang cộng dồn. */
+        if (n == 4) {
+            _mm_storeu_ps(dj, mll_att_dot4(goi, v + j * sv0, sv0, D));
+        } else {
+            for (l = 0; l < n; ++l) dj[l] = mll_att_dot1(goi, v + (j + l) * sv0, D);
+        }
+        for (l = 0; l < n; ++l) {
+            float pj = cache_s[j + l] / z;
+            float dsj = pj * (dj[l] - delta);
+            float gk = dsj * sc;
+            mll_att_axpy(cache_a, gk, k + (j + l) * sk0, D);
+            mll_att_axpy(acc_k + (j + l) * sk0, gk, qi, D);
+            mll_att_axpy(acc_v + (j + l) * sv0, pj, goi, D);
+        }
+    }
+    for (d = 0; d < D; ++d) gqi[d] = gqi[d] + cache_a[d];
+}
+#endif
+
 /* ---- Một hàng backward f32-kind ----
  * acc_qb: NULL với f32 (cộng thẳng trên gqb như cũ); với bf16/f16 là
  * accumulator f32 của grad_q đã dời tới lát hiện tại, cùng offset
@@ -567,6 +634,15 @@ static void dab_row_f32(int32_t dtype, const void *qa, const void *kb, const voi
     if (Sseen == 0) {
         return;
     }
+#if defined(__SSE2__)
+    if (dtype == MLL_F32 && acc_qb == NULL && sq1 == 1 && sk1 == 1 && sv1 == 1 && sg1 == 1 &&
+        sgq1 == 1) {
+        dab_row_f32_sse((const float *)qa + i * sq0, (const float *)kb, (const float *)vb,
+                        (const float *)gob + i * sg0, (float *)gqb + i * sgq0, acc_k + k_off,
+                        acc_v + v_off, cache_s, cache_a, Sseen, D, sk0, sv0, sc);
+        return;
+    }
+#endif
     /* Một lượt tính điểm theo hàng như dab_row_f64: cache_s giữ s_j rồi
      * e_j ở kiểu tính float kể cả với bf16/f16 (không hạ xuống 2 byte),
      * mỗi (i, j) đúng một dot Q·K và một expf; thứ tự cộng dot (d tăng),

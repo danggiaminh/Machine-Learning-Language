@@ -69,8 +69,7 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 
 use mll_backend_cpu::dispatch::{
-    TensorBinding, dispatch_adamw_step_checked, dispatch_amp_unscale_check_checked,
-    run_backward_chain,
+    BackwardChain, TensorBinding, dispatch_adamw_step_checked, dispatch_amp_unscale_check_checked,
 };
 use mll_backend_cpu::ffi::{MLL_MAX_DIMS, MllTensor};
 use mll_core::checkpoint::{CheckpointTensor, CheckpointView, select_matching};
@@ -841,6 +840,7 @@ unsafe fn run_steps(
     let mut warned_non_finite = false;
     // data_t0 >= 0 và data_t0 + steps không tràn i64 (`read_optimizer_state`).
     let data_step0 = u64::try_from(data_t0).unwrap_or(0);
+    let mut chain: Option<BackwardChain<'_>> = None;
     for k in 1..=train.steps {
         // SAFETY: điều kiện của hàm.
         unsafe { write_tok_blocks(ctx, data_step0, k) };
@@ -857,27 +857,34 @@ unsafe fn run_steps(
             let _ = writeln!(lines, "step {k}: loss = {text}");
             loss_non_finite = matches!(text.as_str(), "NaN" | "inf" | "-inf").then_some(text);
         }
-        // SAFETY: điều kiện của hàm; grad_base trỏ vùng session đủ
-        // `layout.grad_bytes` byte; ws_ptr đủ `ws_bytes` byte căn 64, không
-        // giao arena nào; forbidden gồm arena step, pool và vùng session.
-        unsafe {
-            run_backward_chain(
-                ctx.plan,
-                &layout.graph,
-                &layout.backward,
-                &layout.forward_names,
-                ctx.bindings,
-                &layout.grad_bindings,
-                ctx.step_base,
-                grad_base,
-                layout.seed_id,
-                train.seed,
-                ctx.forbidden,
-                ctx.ws_ptr,
-                train.ws_bytes,
-            )
-        }
-        .map_err(driver_failure_from_dispatch)?;
+        // Tiền kiểm một lần, sau forward đầu tiên (giữ thứ tự báo lỗi), rồi dùng
+        // cho mọi bước: plan, binding và hai arena không đổi trong cả lượt chạy.
+        let chain = match &chain {
+            Some(chain) => chain,
+            // SAFETY: điều kiện của hàm; grad_base trỏ vùng session đủ
+            // `layout.grad_bytes` byte, sống hết vòng bước.
+            None => chain.insert(
+                unsafe {
+                    BackwardChain::new(
+                        ctx.plan,
+                        &layout.graph,
+                        &layout.backward,
+                        &layout.forward_names,
+                        ctx.bindings,
+                        &layout.grad_bindings,
+                        ctx.step_base,
+                        grad_base,
+                        layout.seed_id,
+                        train.seed,
+                    )
+                }
+                .map_err(driver_failure_from_dispatch)?,
+            ),
+        };
+        // SAFETY: điều kiện của hàm; ws_ptr đủ `ws_bytes` byte căn 64, không giao
+        // arena nào; forbidden gồm arena step, pool và vùng session.
+        unsafe { chain.run(ctx.forbidden, ctx.ws_ptr, train.ws_bytes) }
+            .map_err(driver_failure_from_dispatch)?;
         let skipped = match train.inv_scale {
             // SAFETY: điều kiện của hàm.
             Some(inv) => unsafe { unscale_param_grads(ctx, inv) }?,

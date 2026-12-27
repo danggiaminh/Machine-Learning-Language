@@ -5,6 +5,7 @@
  * với phép tính scalar libm. f64/strided giữ scalar nguyên văn. Workspace 0.
  */
 #include "g2/act.h"
+#include "common/mll_expf.h"
 
 #include <float.h>
 #include <math.h>
@@ -145,6 +146,16 @@ static void act_row_f32(int op, float *restrict o, const float *x, int64_t n, in
     int64_t i;
     if (so == 1 && sx == 1) {
         int64_t v = 0;
+        if (op == ACT_SILU) {
+            /* act_silu_f32 cho tám phần tử một lượt: y = x / (1 + expf(-x)). */
+            const __m256 one = _mm256_set1_ps(1.0f);
+            const __m256 sign = _mm256_set1_ps(-0.0f);
+            for (; v + 8 <= n; v += 8) {
+                const __m256 xv = _mm256_loadu_ps(x + v);
+                const __m256 t = mll_expf8(_mm256_xor_ps(xv, sign));
+                _mm256_storeu_ps(o + v, _mm256_div_ps(xv, _mm256_add_ps(one, t)));
+            }
+        }
         for (; v + 8 <= n; v += 8) {
             float tmp[8];
             int t;

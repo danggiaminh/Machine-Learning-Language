@@ -2,3 +2,4 @@
 name = "mll-core"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true

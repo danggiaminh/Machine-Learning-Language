@@ -4874,17 +4874,20 @@ fn plan_wants_blas_pair(prepared: &PreparedPlan) -> bool {
     per_run.saturating_mul(prepared.run_count_hint.max(1)) >= BLAS_PAIR_PROGRAM_MIN_WORK
 }
 
-/// Đọc `MLL_KERNEL_PATH` (ref/fast/gpu, thiếu mặc định ref — giữ hành vi cũ).
-/// Trả đường kernel của planner và cờ lane gpu: `gpu` lập kế hoạch như `ref`,
-/// chỉ matmul lên GPU (init sau backend CPU; không dùng được là N-0044, không
-/// lùi về CPU). Giá trị lạ là lỗi startup D-0404, không âm thầm rơi về ref
-/// (trước đây CLI hardcode Ref nên đường fast không
-/// tới được runtime qua CLI). `fast` trên máy thiếu AVX2, FMA hay F16C là
-/// N-0039: kernel lane fast sẽ SIGILL, và cũng không lùi về ref.
+/// Đọc `MLL_KERNEL_PATH` (ref/fast/gpu). Không đặt thì chạy `fast`, trừ CPU
+/// thiếu AVX2, FMA hay F16C thì chạy `ref`. Trả đường kernel của planner và cờ
+/// lane gpu: `gpu` lập kế hoạch như `ref`, chỉ matmul lên GPU (init sau backend
+/// CPU; không dùng được là N-0044, không lùi về CPU). Giá trị lạ là lỗi startup
+/// D-0404, không âm thầm rơi về làn mặc định. Đặt `fast` trên máy thiếu AVX2,
+/// FMA hay F16C là N-0039: kernel lane fast sẽ SIGILL, và không lùi về ref.
 fn kernel_path_from_env() -> Result<(KernelPath, bool), DriverFailure> {
     // `var_os`: giá trị không phải UTF-8 cũng là giá trị lạ, không phải vắng.
     let Some(value) = std::env::var_os("MLL_KERNEL_PATH") else {
-        return Ok((KernelPath::Ref, false));
+        let path = match mll_backend_cpu::cpu_features::check_fast_cpu() {
+            Ok(()) => KernelPath::Fast,
+            Err(_) => KernelPath::Ref,
+        };
+        return Ok((path, false));
     };
     match value.to_str() {
         Some("ref") => Ok((KernelPath::Ref, false)),

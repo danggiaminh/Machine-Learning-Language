@@ -14,7 +14,8 @@
  * GPU không nhận (không phải f32 2 chiều, chiều 0, hay vượt giới hạn thiết bị); bên gọi chạy CPU.
  * Đầu vào được chép sang buffer host-visible (trên GPU tích hợp đó cũng là bộ nhớ thiết bị), shader
  * chạy, kết quả chép về out; GPU không đọc, ghi arena. Một lần submit không quá max_work phép
- * nhân-cộng (chia theo K rồi theo hàng, ít nhất một khối 16x16x32), để driver không coi là treo.
+ * nhân-cộng (chia theo K rồi theo hàng, ít nhất 12 hàng x 32 phần tử K), để driver không coi là
+ * treo.
  * Lỗi Vulkan: MLL_E_INTERNAL, err ghi giai đoạn; out giữ nguyên. Sau lỗi submit/wait ctx bị đánh
  * dấu hỏng, lời gọi sau trả MLL_VK_STAGE_BROKEN.
  */

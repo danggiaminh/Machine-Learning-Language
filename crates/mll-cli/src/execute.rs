@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 
 use mll_backend_cpu::dispatch::{
-    DispatchError, StepRunOptions, TensorBinding, run_step, run_step_scratch_bytes,
+    DispatchError, PreparedStep, StepRunOptions, TensorBinding, run_step, run_step_scratch_bytes,
 };
 use mll_backend_cpu::paged_pool::PoolMemory;
 use mll_backend_cpu::thread_pool::ThreadPool;
@@ -1277,7 +1277,7 @@ impl<'a> StepRunner<'a> {
             (None, Some(decode)) => {
                 output.decode_tokens = Some(self.run_decode(decode, cache_seq)?);
             }
-            (None, None) => self.run_plan(&prepared.plan, true)?,
+            (None, None) => self.run_plan(&prepared.plan, None, true)?,
         }
         let Snapshot { text, lines, .. } = self.snapshot;
         if looped {
@@ -1309,7 +1309,14 @@ impl<'a> StepRunner<'a> {
     /// `with_snapshot` tắt thì không dựng dòng snapshot nào (vòng lặp chỉ bật ở
     /// bước cuối). Callback luôn được truyền: nó còn ghi op cuối đã xong, để lỗi chỉ số
     /// nêu đúng op hỏng. Caller xoá hay cắt `snapshot` trước khi gọi.
-    fn run_plan(&mut self, step_plan: &StepPlan, with_snapshot: bool) -> Result<(), DriverFailure> {
+    /// `ready` là `step_plan` đã chuẩn bị sẵn trên `self.bindings` và arena này;
+    /// `None` thì [`run_step`] tự chuẩn bị cho đúng lượt này.
+    fn run_plan(
+        &mut self,
+        step_plan: &StepPlan,
+        ready: Option<&PreparedStep<'_>>,
+        with_snapshot: bool,
+    ) -> Result<(), DriverFailure> {
         let step = self.step;
         let snapshot = &mut self.snapshot;
         let page_owners = &mut self.page_owners;
@@ -1334,15 +1341,19 @@ impl<'a> StepRunner<'a> {
         // trỏ `loop_scratch` căn 64, đủ loop_ws_bytes byte, sống lâu hơn runner
         // này và không giao vùng descriptor nào.
         let result = unsafe {
-            run_step(
-                step_plan,
-                self.bindings,
-                step.base,
-                &self.resources.forbidden_forward,
-                self.loop_ws,
-                self.loop_ws_bytes,
-                opts,
-            )
+            let forbidden = &self.resources.forbidden_forward;
+            match ready {
+                Some(ready) => ready.run(forbidden, self.loop_ws, self.loop_ws_bytes, opts),
+                None => run_step(
+                    step_plan,
+                    self.bindings,
+                    step.base,
+                    forbidden,
+                    self.loop_ws,
+                    self.loop_ws_bytes,
+                    opts,
+                ),
+            }
         };
         // Đụng trang xảy ra ở một op đã xong, trước mọi lỗi của op sau nó: báo trước.
         // Lỗi ở đây bỏ cả báo cáo, trước dòng in và file nào.
@@ -1399,9 +1410,11 @@ impl<'a> StepRunner<'a> {
                 None => Ok(String::new()),
             };
         let (bindings, resources) = (self.bindings, self.resources);
+        // SAFETY: step.base trỏ arena sống hết vòng huấn luyện, không đổi địa chỉ.
+        let ready = unsafe { PreparedStep::new(&prepared.plan, bindings, step.base) };
         let mut forward = |with_snapshot: bool| {
             self.snapshot.clear();
-            self.run_plan(&prepared.plan, with_snapshot)
+            self.run_plan(&prepared.plan, Some(&ready), with_snapshot)
         };
         // SAFETY: step.base lấy sau lần truy cập trực tiếp cuối vào arena
         // (vòng fill, nạp checkpoint); trong lời gọi arena chỉ được truy
@@ -1435,12 +1448,16 @@ impl<'a> StepRunner<'a> {
         let (prepared, step) = (self.prepared, self.step);
         // Độ dài và số dòng của snapshot ngay trước bước đầu.
         let mut body_mark: Option<(usize, usize)> = None;
-        let mut forward = |part: decode::Part, step_plan: &StepPlan, with_snapshot: bool| {
+        let bindings = self.bindings;
+        let mut forward = |part: decode::Part,
+                           step_plan: &StepPlan,
+                           ready: Option<&PreparedStep<'_>>,
+                           with_snapshot: bool| {
             if part == decode::Part::Step {
                 let mark = *body_mark.get_or_insert_with(|| self.snapshot.mark());
                 self.snapshot.rewind(mark);
             }
-            self.run_plan(step_plan, with_snapshot)
+            self.run_plan(step_plan, ready, with_snapshot)
         };
         // SAFETY: step.base lấy sau lần truy cập trực tiếp cuối vào
         // arena (vòng fill, nạp checkpoint); trong lời gọi arena chỉ
@@ -1449,6 +1466,7 @@ impl<'a> StepRunner<'a> {
             decode::run(
                 decode,
                 &prepared.plan,
+                bindings,
                 prepared.calls_snapshot.len(),
                 step.base,
                 step.len,

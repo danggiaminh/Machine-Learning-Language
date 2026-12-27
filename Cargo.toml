@@ -5,3 +5,12 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+rust-version = "1.101.0"
+
+# Bản phát hành: LTO toàn phần, một đơn vị biên dịch, bỏ đường dẫn máy khỏi
+# nhị phân (trim-paths, ổn định từ Rust 1.101.0). Không ảnh hưởng `cargo test`
+# (dùng profile test kế thừa dev).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+trim-paths = "all"

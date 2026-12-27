@@ -2,6 +2,7 @@
 name = "mll-backend-cpu"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 mll-core = { path = "../mll-core" }

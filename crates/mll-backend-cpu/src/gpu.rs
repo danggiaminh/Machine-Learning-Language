@@ -21,10 +21,10 @@ use crate::ffi::MllTensor;
 pub const GPU_MIN_WORK: i64 = 1 << 26;
 
 /// M, K, N nhỏ hơn mức này thì chạy CPU dù đủ việc: trên cùng máy đo, matmul mỏng (vector, vài hàng)
-/// chậm hơn CPU tới 4 lần.
+/// chậm hơn CPU nhiều lần (32x65536x32: hơn 10 lần).
 pub const GPU_MIN_DIM: i64 = 128;
 
-/// Trần số phép nhân-cộng của một lần submit (khoảng vài chục ms trên GPU tích hợp), để phép nhân
+/// Trần số phép nhân-cộng của một lần submit (hơn 10 ms trên HD 520), để phép nhân
 /// lớn không bị driver coi là treo.
 pub const DEFAULT_MAX_WORK: u64 = 1 << 30;
 
@@ -282,10 +282,10 @@ pub fn offloads(m: i64, n: i64, k: i64) -> bool {
 pub fn matmul_device_bytes(m: u64, k: u64, n: u64) -> u64 {
     let segment =
         |r: u64, c: u64| r.saturating_mul(c).saturating_mul(4).saturating_add(255) / 256 * 256;
-    // Hàng của A (K phần tử) và của B (N phần tử) đệm lên bội 4.
-    let pad = |v: u64| v.saturating_add(3) / 4 * 4;
-    let need = segment(m, pad(k))
-        .saturating_add(segment(k, pad(n)))
+    // A đệm hàng lên bội 12 và K lên bội 4; B đệm N lên bội 32 (tấm của `vk_matmul.c`).
+    let pad = |v: u64, to: u64| v.saturating_add(to - 1) / to * to;
+    let need = segment(pad(m, 12), pad(k, 4))
+        .saturating_add(segment(k, pad(n, 32)))
         .saturating_add(segment(m, n));
     need.saturating_add((1 << 20) - 1) / (1 << 20) * (1 << 20)
 }

@@ -246,6 +246,40 @@ fn case_chunked() {
     }
 }
 
+/// K dài hơn một đoạn 256 và chia nhiều submit: mốc chia rơi giữa đoạn hoặc vắt qua mốc 256.
+fn case_chunked_long_k() {
+    use Layout::{ColMajor, Padded, RowMajor};
+    let rm = (RowMajor, RowMajor, RowMajor);
+    let mixed = (ColMajor, Padded, Padded);
+    // B cột-chính: nhánh stride khác 1 của vkm_pack_b với K > 256.
+    let b_col = (Padded, ColMajor, ColMajor);
+    let mut seed = 1000;
+    for &(m, k, n) in &[(37, 600, 45), (26, 513, 33), (12, 257, 64)] {
+        for max_work in [1u64, (m * n * 96) as u64, (m * n * 288) as u64] {
+            for layouts in [rm, mixed, b_col] {
+                seed += 1;
+                compare_case(m, k, n, layouts, max_work, seed);
+            }
+        }
+    }
+}
+
+/// Đường đảo thứ tự dispatch: số hàng nhóm ít hơn số tấm cột, hoặc tấm cột nhiều hơn 64.
+fn case_wide() {
+    use Layout::{Padded, RowMajor};
+    let rm = (RowMajor, RowMajor, RowMajor);
+    let pad_out = (RowMajor, RowMajor, Padded);
+    let d = gpu::DEFAULT_MAX_WORK;
+    compare_case(24, 64, 400, rm, d, 2000);
+    compare_case(13, 300, 700, pad_out, d, 2001);
+    compare_case(25, 40, 2100, pad_out, d, 2002);
+    // 67 hàng nhóm, 66 tấm cột: chỉ đảo nhờ luật tấm cột > 64.
+    compare_case(800, 16, 2100, rm, d, 2003);
+    compare_case(30, 600, 500, pad_out, (30 * 500 * 96) as u64, 2004);
+    // Đảo cùng với chia theo hàng: mỗi submit 24 hàng (2 hàng nhóm), row_begin > 0.
+    compare_case(48, 64, 100, rm, 100 * 32 * 24, 2005);
+}
+
 /// NaN, inf đi như `ref`, kể cả khi phép nhân bị chia theo K: phần tử K của đoạn sau không được
 /// đem nhân với số 0 đệm của đoạn trước (0 * inf = NaN).
 fn case_nan_inf() {
@@ -257,8 +291,8 @@ fn case_nan_inf() {
     a.set(4, 6, f32::INFINITY);
     b.set(6, 2, 0.0); // inf * 0 = NaN ở (4, 2)
     b.set(9, 11, f32::NEG_INFINITY);
-    b.set(20, 14, f32::INFINITY); // đoạn K thứ hai khi chia 16
-    b.set(35, 15, f32::NAN); // đoạn K thứ ba
+    b.set(20, 14, f32::INFINITY); // đoạn K đầu (0..32) khi chia
+    b.set(35, 15, f32::NAN); // đoạn K thứ hai
     let want = Mat::filled(m, n, rm, SENTINEL);
     run_ref(&want.desc(), &a.desc(), &b.desc()).expect("ref nan/inf");
     for max_work in [gpu::DEFAULT_MAX_WORK, 1] {
@@ -277,6 +311,33 @@ fn case_nan_inf() {
                     assert_eq!(g, w, "dấu inf ở {at}");
                 }
             }
+        }
+    }
+}
+
+/// K không chia hết cho 4 và hai tấm cột: hàng B quá k phải là 0, không phải hàng 0 của tấm kế.
+fn case_inf_odd_k() {
+    let (m, k, n) = (4, 41, 40);
+    let rm = Layout::RowMajor;
+    let a = Mat::random(m, k, rm, 9);
+    let mut b = Mat::random(k, n, rm, 10);
+    b.set(0, 33, f32::INFINITY);
+    let want = Mat::filled(m, n, rm, SENTINEL);
+    run_ref(&want.desc(), &a.desc(), &b.desc()).expect("ref inf, k lẻ");
+    let got = Mat::filled(m, n, rm, SENTINEL);
+    assert!(
+        run_gpu_only(&got.desc(), &a.desc(), &b.desc(), gpu::DEFAULT_MAX_WORK).expect("gpu"),
+        "GPU phải nhận ca inf, k lẻ"
+    );
+    for i in 0..m {
+        for j in 0..n {
+            let (g, w) = (got.at(i, j), want.at(i, j));
+            assert_eq!(g.is_nan(), w.is_nan(), "NaN ở ({i},{j}): gpu={g} ref={w}");
+            assert_eq!(
+                g.is_infinite(),
+                w.is_infinite(),
+                "inf ở ({i},{j}): gpu={g} ref={w}"
+            );
         }
     }
 }
@@ -463,11 +524,14 @@ fn main() {
         }
     };
     println!("GPU: {} (driver {})", device.name, device.driver());
-    let cases: [(&str, fn()); 7] = [
+    let cases: [(&str, fn()); 10] = [
         ("shapes", case_shapes),
         ("layouts", case_layouts),
         ("chunked", case_chunked),
+        ("chunked_long_k", case_chunked_long_k),
+        ("wide", case_wide),
         ("nan_inf", case_nan_inf),
+        ("inf_odd_k", case_inf_odd_k),
         ("errors_match_ref", case_errors_match_ref),
         ("fallback", case_fallback),
         ("threshold", case_threshold),

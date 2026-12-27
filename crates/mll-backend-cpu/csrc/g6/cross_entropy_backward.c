@@ -8,6 +8,7 @@
  * quá tile thì vòng hai tính lại expf) rồi dùng lại cho tổng s và p_j = e_j/s.
  * Chỉ gọi libm: exp/expf.
  */
+#include "common/mll_expf.h"
 #include "cross_entropy_backward.h"
 
 #include <float.h>
@@ -290,7 +291,18 @@ static int ceb_flat_row_f32(float *restrict o, const float *restrict x, int64_t 
         }
         if (v > m) m = v;
     }
-    for (j = 0; j < classes; ++j) {
+    j = 0;
+#if defined(__SSE2__)
+    for (; j + 4 <= classes; j += 4) {
+        /* exp theo lô; s vẫn cộng từng phần tử theo j tăng. */
+        _mm_storeu_ps(o + j, mll_expf4(_mm_sub_ps(_mm_loadu_ps(x + j), _mm_set1_ps(m))));
+        s = s + o[j];
+        s = s + o[j + 1];
+        s = s + o[j + 2];
+        s = s + o[j + 3];
+    }
+#endif
+    for (; j < classes; ++j) {
         float e = expf(x[j] - m);
         o[j] = e;
         s = s + e;

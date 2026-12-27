@@ -12,14 +12,15 @@
 
 use mll_backend_cpu::blas_init::{WarmupBuffer, init as blas_init};
 use mll_backend_cpu::dispatch::{
-    DispatchError, StepRunOptions, TensorBinding, backward_chain_workspace, dispatch_add_checked,
-    dispatch_cast_checked, dispatch_copy_checked, dispatch_cross_entropy_backward_checked,
-    dispatch_dense_attention_backward_checked, dispatch_embedding_backward_checked,
-    dispatch_gelu_backward_checked, dispatch_layernorm_backward_checked,
-    dispatch_masked_fill_backward_checked, dispatch_matmul_backward_checked,
-    dispatch_max_backward_checked, dispatch_mean_backward_checked, dispatch_mul_backward_checked,
-    dispatch_rope_backward_checked, dispatch_scale_checked, dispatch_sum_backward_checked,
-    require_blas_ready, run_backward_chain, run_step,
+    BackwardChain, DispatchError, StepRunOptions, TensorBinding, backward_chain_workspace,
+    dispatch_add_checked, dispatch_cast_checked, dispatch_copy_checked,
+    dispatch_cross_entropy_backward_checked, dispatch_dense_attention_backward_checked,
+    dispatch_embedding_backward_checked, dispatch_gelu_backward_checked,
+    dispatch_layernorm_backward_checked, dispatch_masked_fill_backward_checked,
+    dispatch_matmul_backward_checked, dispatch_max_backward_checked,
+    dispatch_mean_backward_checked, dispatch_mul_backward_checked, dispatch_rope_backward_checked,
+    dispatch_scale_checked, dispatch_sum_backward_checked, require_blas_ready, run_backward_chain,
+    run_step,
 };
 use mll_backend_cpu::ffi::MllTensor;
 use mll_core::autodiff::{BackwardGraph, BackwardStep, ForwardOp, Graph, TensorId, build_backward};
@@ -1549,6 +1550,88 @@ fn case_accum_x_two_ops() {
     close32("x hai op grad_x", &c.grad_f32("x"), &[4.0, -8.0, 2.0, 12.0]);
 }
 
+/// Cùng chuỗi x hai op, tiền kiểm một lần rồi chạy hai lần. Lần hai đổi x trong arena
+/// forward (y giữ nguyên): grad_x = y + 2·x = [2,-4,1,6] + [4,2,2,2] = [6,-2,3,8], tức
+/// chuỗi đã tiền kiểm đọc dữ liệu hiện tại và xóa grad cũ trước khi cộng.
+fn case_prepared_chain_runs_again() {
+    let specs = [
+        ts("x", F32, &[2, 2], 0, 2),
+        ts("y", F32, &[2, 2], 1, 2),
+        ts("z", F32, &[2, 2], 2, 3),
+        ts("s", F32, &[], 3, 3),
+    ];
+    let mut ops = Ops::default();
+    ops.scalars.push(ScaleAxpyCallSpec {
+        id: "sc2".to_string(),
+        op_index: 1,
+        kind: ScaleAxpyKind::Scale,
+        alpha: 2.0,
+        x: opnd!(ScalarOperandSpec, "x", 2, 2, 2, 4),
+        y_or_out: opnd!(ScalarOperandSpec, "y", 2, 2, 2, 4),
+    });
+    ops.binaries.push(BinaryCallSpec {
+        id: "mul2".to_string(),
+        op_index: 2,
+        op: BinaryOpKind::Mul,
+        a: opnd!(BinaryOperandSpec, "x", 2, 2, 2, 4),
+        b: opnd!(BinaryOperandSpec, "y", 2, 2, 2, 4),
+        out: opnd!(BinaryOperandSpec, "z", 2, 2, 2, 4),
+    });
+    ops.reduces.push(ReduceCallSpec {
+        id: "rd5".to_string(),
+        op_index: 3,
+        kind: ReduceKind::Sum,
+        x: opnd!(ReduceOperandSpec, "z", 2, 2, 2, 4),
+        out: opnd!(ReduceOperandSpec, "s", 1, 1, 1, 4),
+    });
+    let mut c = plan_chain(
+        &specs,
+        &ops,
+        "s",
+        &[
+            ("x", f32b(&[1.0, -2.0, 0.5, 3.0])),
+            ("y", f32b(&[2.0, -4.0, 1.0, 6.0])),
+        ],
+    );
+    let mut ws = Buf::new(WS_BYTES, 0);
+    let wp = ws.ptr();
+    let forbidden = [(c.fwd.addr(), c.fwd.len), (c.grad.addr(), c.grad.len)];
+    let fp = c.fwd.ptr();
+    let gp = c.grad.ptr();
+    let x_off = tensor_off(&c.plan, "x");
+    // SAFETY: như `Chain::run`; plan, đồ thị và binding sống hết đời `chain`, hai arena và
+    // ws không đổi địa chỉ giữa hai lượt.
+    let chain = unsafe {
+        BackwardChain::new(
+            &c.plan,
+            &c.graph,
+            &c.backward,
+            &c.names,
+            &c.bindings,
+            &c.gbindings,
+            fp,
+            gp,
+            c.seed,
+            1.0,
+        )
+    }
+    .expect("tiền kiểm chuỗi phải Ok");
+    // SAFETY: cùng điều kiện.
+    unsafe { chain.run(&forbidden, wp, WS_BYTES) }.expect("lượt một phải Ok");
+    let first = c.grad.bytes().to_vec();
+    let grad_x = c.index("x");
+    let (at, len) = (c.grad_off[grad_x], c.grad_len[grad_x]);
+    close32(
+        "lượt một grad_x",
+        &rf32(&first[at..at + len]),
+        &[4.0, -8.0, 2.0, 12.0],
+    );
+    c.fwd.bytes_mut()[x_off..x_off + 16].copy_from_slice(&f32b(&[2.0, 1.0, 1.0, 1.0]));
+    // SAFETY: cùng điều kiện.
+    unsafe { chain.run(&forbidden, wp, WS_BYTES) }.expect("lượt hai phải Ok");
+    close32("lượt hai grad_x", &c.grad_f32("x"), &[6.0, -2.0, 3.0, 8.0]);
+}
+
 // ---------------------------------------------------------------------------
 // Mục 4: tiền kiểm workspace.
 
@@ -2602,7 +2685,8 @@ fn main() {
         std::process::exit(2);
     }
 
-    let cases: [(&str, fn()); 43] = [
+    let cases: [(&str, fn()); 44] = [
+        ("prepared_chain_runs_again", case_prepared_chain_runs_again),
         ("gelu_direct", case_gelu_direct),
         ("layernorm_direct", case_layernorm_direct),
         ("sum_direct", case_sum_direct),

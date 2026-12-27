@@ -1,22 +1,28 @@
 // C[m][n] = A[m][k] * B[k][n], f32.
 //
-// Đầu vào đã đóng gói (vk_matmul.c), đều hàng-chính: A là m hàng, mỗi hàng kq = ceil(k/4) vec4; B là
-// k hàng, mỗi hàng nq = ceil(n/4) vec4; phần thừa đệm 0. C là hàng-chính liền khối, không đệm.
+// Đầu vào đã đóng gói thành tấm (vk_matmul.c), phần thừa đệm 0. Cả hai xếp theo ĐOẠN K 256 trước,
+// trong đoạn mới theo tấm, nên các tấm nằm liền nhau (xếp tấm dài suốt K thì khoảng cách tấm k*128
+// byte, là lũy thừa 2 khi k=2048, và các tấm tranh cùng một nhóm set của LLC):
+//   A: đoạn -> tấm 12 hàng -> [qlen][12] vec4 (một vec4 = 4 phần tử K của một hàng).
+//   B: đoạn -> tấm 32 cột  -> [len][8] vec4.
+// C hàng-chính liền khối, không đệm.
 //
-// Một workgroup 4x4 tính một khối 16x16 của C, mỗi invocation giữ một ô 4x4 trong thanh ghi. Theo
-// từng đoạn 32 phần tử của K, workgroup nạp 16 hàng x 32 phần tử K của A và 32 hàng x 16 cột của B
-// vào shared memory rồi cộng dồn mat4(b) * a. Hàng ngoài M và phần tử K ngoài [k_begin, k_end) nạp
-// 0 ở cả hai phía, nên không sinh 0 * inf.
+// Một workgroup 8 invocation tính một khối 12 x 32 của C, không dùng shared memory và không barrier:
+// invocation l giữ 4 cột (một vec4 của B mỗi hàng K) nhân với 12 hàng, tức 48 số cộng dồn. Phần tử
+// A có chỉ số giống nhau ở mọi invocation của workgroup, nên driver đọc một lần cho cả subgroup.
 //
-// Một phép nhân lớn được chia thành nhiều lần submit theo K (accumulate = 1 cộng tiếp vào C) và theo
-// hàng (row_begin .. row_end). k_begin là bội 32; k_end là k_begin cộng bội 32, hoặc k. Bên gọi bảo
-// đảm m*4*kq, k*4*nq, m*n < 2^31 nên chỉ số 32 bit không tràn.
+// Phần tử K ngoài [k_begin, k_end) lấy B = 0; phần đệm của A là 0. Hàng ngoài M và cột ngoài N có
+// thể ra NaN (0 * inf) nhưng không được ghi ra C.
+//
+// Đoạn K của tấm (256) độc lập với đoạn K của một lần submit. k_begin là bội 32; k_end là k_begin
+// cộng bội 32, hoặc k. row_begin là bội 12. accumulate = 1 cộng tiếp vào C. Bên gọi bảo đảm
+// ceil(m/12)*12*4*kq, k*ceil(n/32)*32, m*n < 2^31 nên chỉ số 32 bit không tràn.
 //
 // Sửa file này thì sinh lại header (chạy trong thư mục này):
 //   glslangValidator -V matmul.comp --vn mll_matmul_spv -o matmul_spv.h
 #version 450
 
-layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ABuf { vec4 a[]; };
 layout(std430, set = 0, binding = 1) readonly buffer BBuf { vec4 b[]; };
@@ -31,66 +37,52 @@ layout(push_constant) uniform Push {
     uint row_begin;
     uint row_end;
     uint accumulate;
+    // 1: gl_WorkGroupID.x đếm hàng nhóm, .y đếm tấm cột.
+    uint swap;
 } pc;
 
-// tile_a[hàng * 8 + t]: phần tử K 4t..4t+3 (của đoạn hiện tại) trên một hàng A.
-// tile_b[d * 4 + q]: 4 cột q của hàng B thứ d trong đoạn.
-shared vec4 tile_a[128];
-shared vec4 tile_b[128];
+#define ROWS(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11)
 
 void main() {
-    uint lx = gl_LocalInvocationID.x;
-    uint ly = gl_LocalInvocationID.y;
-    uint row0 = pc.row_begin + gl_WorkGroupID.y * 16u;
-    uint col0 = gl_WorkGroupID.x * 16u;
+    uint l = gl_LocalInvocationID.x;
+    uint wg_col = pc.swap != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint wg_row = pc.swap != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y;
+    uint row0 = pc.row_begin + wg_row * 12u;
+    uint col = wg_col * 32u + l * 4u;
     uint kq = (pc.k + 3u) / 4u;
-    uint nq = (pc.n + 3u) / 4u;
-    // 128 ô của mỗi khối chia cho 16 invocation: mỗi invocation nạp 8 vec4 của A và 8 của B.
-    uint slot = gl_LocalInvocationIndex * 8u;
+    uint a_panel = row0 / 12u;
+    uint a_panels = (pc.m + 11u) / 12u;
+    uint b_panels = (pc.n + 31u) / 32u;
 
-    // accR: hàng R của ô 4x4, mỗi thành phần một cột.
-    vec4 acc0 = vec4(0.0);
-    vec4 acc1 = vec4(0.0);
-    vec4 acc2 = vec4(0.0);
-    vec4 acc3 = vec4(0.0);
+#define DECLARE(r) vec4 acc##r = vec4(0.0);
+    ROWS(DECLARE)
 
-    for (uint k0 = pc.k_begin; k0 < pc.k_end; k0 += 32u) {
-        barrier();
-        for (uint s = 0u; s < 8u; ++s) {
-            uint cell = slot + s;
-            uint row = row0 + cell / 8u;
-            uint kk = k0 + (cell % 8u) * 4u;
-            tile_a[cell] =
-                (row < pc.row_end && kk < pc.k_end) ? a[row * kq + (kk >> 2u)] : vec4(0.0);
-            uint kb = k0 + cell / 4u;
-            uint colq = col0 / 4u + cell % 4u;
-            tile_b[cell] = (kb < pc.k_end && colq < nq) ? b[kb * nq + colq] : vec4(0.0);
-        }
-        barrier();
-        for (uint t = 0u; t < 8u; ++t) {
-            vec4 a0 = tile_a[(ly * 4u + 0u) * 8u + t];
-            vec4 a1 = tile_a[(ly * 4u + 1u) * 8u + t];
-            vec4 a2 = tile_a[(ly * 4u + 2u) * 8u + t];
-            vec4 a3 = tile_a[(ly * 4u + 3u) * 8u + t];
-            // Cột j của bk là 4 cột kết quả nhân với phần tử K thứ 4t + j.
-            mat4 bk = mat4(tile_b[(t * 4u + 0u) * 4u + lx], tile_b[(t * 4u + 1u) * 4u + lx],
-                           tile_b[(t * 4u + 2u) * 4u + lx], tile_b[(t * 4u + 3u) * 4u + lx]);
-            acc0 += bk * a0;
-            acc1 += bk * a1;
-            acc2 += bk * a2;
-            acc3 += bk * a3;
-        }
+    for (uint k0 = pc.k_begin; k0 < pc.k_end; k0 += 4u) {
+        uint c0 = k0 & ~255u;
+        uint len = min(256u, pc.k - c0);
+        uint b_at = (c0 * b_panels + wg_col * len + (k0 - c0)) * 8u + l;
+        uint q0 = c0 >> 2u;
+        uint a_at = (q0 * a_panels + a_panel * min(64u, kq - q0) + ((k0 >> 2u) - q0)) * 12u;
+        vec4 b0 = b[b_at];
+        vec4 b1 = k0 + 1u < pc.k_end ? b[b_at + 8u] : vec4(0.0);
+        vec4 b2 = k0 + 2u < pc.k_end ? b[b_at + 16u] : vec4(0.0);
+        vec4 b3 = k0 + 3u < pc.k_end ? b[b_at + 24u] : vec4(0.0);
+#define MAD(r)                                                              \
+    {                                                                       \
+        vec4 av = a[a_at + uint(r)];                                        \
+        acc##r += b0 * av.x + b1 * av.y + b2 * av.z + b3 * av.w;            \
+    }
+        ROWS(MAD)
     }
 
-    uint row = row0 + ly * 4u;
-    uint col = col0 + lx * 4u;
-    for (uint i = 0u; i < 4u; ++i) {
-        vec4 acc = i == 0u ? acc0 : (i == 1u ? acc1 : (i == 2u ? acc2 : acc3));
-        for (uint j = 0u; j < 4u; ++j) {
-            if (row + i < pc.row_end && col + j < pc.n) {
-                uint at = (row + i) * pc.n + col + j;
-                c[at] = pc.accumulate != 0u ? c[at] + acc[j] : acc[j];
-            }
-        }
+#define STORE(r)                                                            \
+    if (row0 + uint(r) < pc.row_end) {                                      \
+        for (uint j = 0u; j < 4u; ++j) {                                    \
+            if (col + j < pc.n) {                                           \
+                uint at = (row0 + uint(r)) * pc.n + col + j;                \
+                c[at] = pc.accumulate != 0u ? c[at] + acc##r[j] : acc##r[j]; \
+            }                                                               \
+        }                                                                   \
     }
+    ROWS(STORE)
 }

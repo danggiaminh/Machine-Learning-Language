@@ -5,6 +5,10 @@
  * Không cấp phát động, không VLA, không biến toàn cục hay static ghi được.
  * Chỉ gọi libm: sqrt/sqrtf, pow/powf.
  */
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
+
 #include "adamw.h"
 
 #include <float.h>
@@ -178,6 +182,85 @@ static void aw_coef_f32kind(int32_t dtype, double beta, int64_t t, float *b, flo
 
 /* ---- Thân ---- */
 
+#if defined(__SSE2__)
+typedef struct {
+    float lr, b1, b2, c1, c2, bc1, bc2, eps, lrwd;
+} aw_coef;
+
+/* n phần tử liền khối f32. Cùng phép tính, cùng thứ tự như vòng vô hướng; bốn
+ * phần tử của một khối nằm ở bốn địa chỉ khác nhau nên đọc hết rồi mới ghi
+ * cho kết quả trùng bit. */
+static void aw_row_f32_sse(float *p, const float *g, float *m, float *v, int64_t n,
+                           const aw_coef *k) {
+    const __m128 lr = _mm_set1_ps(k->lr), b1 = _mm_set1_ps(k->b1), b2 = _mm_set1_ps(k->b2);
+    const __m128 c1 = _mm_set1_ps(k->c1), c2 = _mm_set1_ps(k->c2), eps = _mm_set1_ps(k->eps);
+    const __m128 bc1 = _mm_set1_ps(k->bc1), bc2 = _mm_set1_ps(k->bc2);
+    const __m128 lrwd = _mm_set1_ps(k->lrwd);
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m128 pp = _mm_loadu_ps(p + i), gg = _mm_loadu_ps(g + i);
+        __m128 m2 = _mm_add_ps(_mm_mul_ps(b1, _mm_loadu_ps(m + i)), _mm_mul_ps(c1, gg));
+        __m128 v2 = _mm_add_ps(_mm_mul_ps(b2, _mm_loadu_ps(v + i)),
+                               _mm_mul_ps(_mm_mul_ps(c2, gg), gg));
+        __m128 mhat = _mm_div_ps(m2, bc1);
+        __m128 vhat = _mm_div_ps(v2, bc2);
+        __m128 denom = _mm_add_ps(_mm_sqrt_ps(vhat), eps);
+        __m128 stepv = _mm_mul_ps(lr, mhat);
+        __m128 decayed = _mm_sub_ps(pp, _mm_mul_ps(lrwd, pp));
+        _mm_storeu_ps(m + i, m2);
+        _mm_storeu_ps(v + i, v2);
+        _mm_storeu_ps(p + i, _mm_sub_ps(decayed, _mm_div_ps(stepv, denom)));
+    }
+    for (; i < n; ++i) {
+        float gg = g[i];
+        float m2 = k->b1 * m[i] + k->c1 * gg;
+        float v2 = k->b2 * v[i] + k->c2 * gg * gg;
+        float mhat = m2 / k->bc1;
+        float vhat = v2 / k->bc2;
+        float denom = sqrtf(vhat) + k->eps;
+        float stepv = k->lr * mhat;
+        float decayed = p[i] - k->lrwd * p[i];
+        m[i] = m2;
+        v[i] = v2;
+        p[i] = decayed - stepv / denom;
+    }
+}
+
+/* Mọi tensor f32 có stride chiều cuối bằng 1: chạy từng hàng, bộ đếm chỉ đi
+ * qua các chiều trước đó theo đúng thứ tự vòng vô hướng. */
+static void aw_exec_f32_sse(const mll_tensor *cp, const mll_tensor *cg, const mll_tensor *cm,
+                            const mll_tensor *cv, const aw_coef *k) {
+    int64_t idx[MLL_MAX_DIMS];
+    int64_t off = 0, off_g = 0, off_m = 0, off_v = 0;
+    int32_t last = cp->ndim - 1;
+    int32_t d;
+
+    for (d = 0; d < MLL_MAX_DIMS; ++d) idx[d] = 0;
+    for (;;) {
+        aw_row_f32_sse((float *)cp->data + off, (const float *)cg->data + off_g,
+                       (float *)cm->data + off_m, (float *)cv->data + off_v, cp->shape[last], k);
+        d = last - 1;
+        while (d >= 0) {
+            if (idx[d] + 1 < cp->shape[d]) {
+                idx[d] += 1;
+                off += cp->stride[d];
+                off_g += cg->stride[d];
+                off_m += cm->stride[d];
+                off_v += cv->stride[d];
+                break;
+            }
+            off -= cp->stride[d] * idx[d];
+            off_g -= cg->stride[d] * idx[d];
+            off_m -= cm->stride[d] * idx[d];
+            off_v -= cv->stride[d] * idx[d];
+            idx[d] = 0;
+            --d;
+        }
+        if (d < 0) break;
+    }
+}
+#endif
+
 static mll_status aw_exec(const mll_tensor *param, const mll_tensor *grad,
                           const mll_tensor *exp_avg, const mll_tensor *exp_avg_sq,
                           int64_t step, double lr_d, double beta1_d, double beta2_d,
@@ -323,6 +406,16 @@ static mll_status aw_exec(const mll_tensor *param, const mll_tensor *grad,
          * dương. Không đạt được với libm đúng (aw_coef_f32kind); nếu libm hỏng
          * thì báo lỗi thay vì chia 0 ra NaN im lặng. */
         if (!(bc1 > 0.0f) || !(bc2 > 0.0f)) return MLL_E_INVARIANT;
+
+#if defined(__SSE2__)
+        if (cp.dtype == MLL_F32 && cp.ndim > 0 && cp.stride[cp.ndim - 1] == 1 &&
+            cg.stride[cp.ndim - 1] == 1 && cm.stride[cp.ndim - 1] == 1 &&
+            cv.stride[cp.ndim - 1] == 1) {
+            const aw_coef k = {lr, b1, b2, c1, c2, bc1, bc2, eps, lrwd};
+            aw_exec_f32_sse(&cp, &cg, &cm, &cv, &k);
+            return MLL_OK;
+        }
+#endif
 
         for (d = 0; d < MLL_MAX_DIMS; ++d) idx[d] = 0;
         off = 0;

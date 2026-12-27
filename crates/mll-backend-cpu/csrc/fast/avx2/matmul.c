@@ -2035,8 +2035,10 @@ static void fa_task32(void *vctx, int64_t task, int slot) {
  * trọn bề ngang rồi mới sang nhóm sau. Mỗi ô out vẫn là đúng dãy phép của mode vec/tail:
  * +0, rồi theo k tăng dần FMA(acc, a_k, b_kj) ở cột bội 8, nhân rồi cộng tách ở cột đuôi,
  * nên trùng bit với lưới tile (NaN so theo mặt nạ). Cộng dồn thẳng vào out (đã kiểm không
- * giao a, b), không dùng ws. Đa luồng chia cột thành đoạn liền rời nhau. N <= FA_NC là một
- * dải, lưới tile giữ cả dải trong thanh ghi nên vẫn đi đường đó.
+ * giao a, b), không dùng ws. Đa luồng chia cột thành đoạn liền rời nhau. Lưới tile với một
+ * hàng chỉ có một chuỗi FMA phụ thuộc nhau cho mỗi 8 cột (nghẽn ở độ trễ), nên N = FA_NC cũng
+ * đi đường này, cộng cả 64 cột một lượt bằng 8 thanh ghi độc lập: B được đọc liền mạch. N lớn
+ * hơn giữ cách gom hàng: đi dọc K theo dải 64 cột sẽ nhảy quãng và chậm hơn (đã đo ở N = 256).
  */
 enum {
     FA_ROW_GROUP = 8,
@@ -2058,13 +2060,49 @@ typedef struct fa_row_ctx {
 } fa_row_ctx;
 
 static int fa_row_eligible(const fa_plan *p, int64_t b_s1) {
-    return p->m == 1 && p->n > FA_NC && p->dtype == MLL_F32 &&
+    return p->m == 1 && p->n >= FA_NC && p->dtype == MLL_F32 &&
            p->trans_b == FA_CBLAS_NO_TRANS && b_s1 == 1 &&
            (!p->out_col_major || p->ldc == 1);
 }
 
 /* Cột [c0, c1); c0 là bội 8. */
+/* N = 64: mỗi ô là +0 rồi FMA theo k tăng dần, 8 thanh ghi cộng dồn độc lập. */
+static void fa_row_wide(const fa_row_ctx *c) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    __m256 s4 = _mm256_setzero_ps(), s5 = _mm256_setzero_ps();
+    __m256 s6 = _mm256_setzero_ps(), s7 = _mm256_setzero_ps();
+    float *out = c->out;
+    int64_t k;
+
+    for (k = 0; k < c->k; ++k) {
+        const float *b = c->b + k * c->ldb;
+        const __m256 av = _mm256_broadcast_ss(c->a + k * c->a_step);
+
+        s0 = _mm256_fmadd_ps(av, _mm256_loadu_ps(b), s0);
+        s1 = _mm256_fmadd_ps(av, _mm256_loadu_ps(b + 8), s1);
+        s2 = _mm256_fmadd_ps(av, _mm256_loadu_ps(b + 16), s2);
+        s3 = _mm256_fmadd_ps(av, _mm256_loadu_ps(b + 24), s3);
+        s4 = _mm256_fmadd_ps(av, _mm256_loadu_ps(b + 32), s4);
+        s5 = _mm256_fmadd_ps(av, _mm256_loadu_ps(b + 40), s5);
+        s6 = _mm256_fmadd_ps(av, _mm256_loadu_ps(b + 48), s6);
+        s7 = _mm256_fmadd_ps(av, _mm256_loadu_ps(b + 56), s7);
+    }
+    _mm256_storeu_ps(out, s0);
+    _mm256_storeu_ps(out + 8, s1);
+    _mm256_storeu_ps(out + 16, s2);
+    _mm256_storeu_ps(out + 24, s3);
+    _mm256_storeu_ps(out + 32, s4);
+    _mm256_storeu_ps(out + 40, s5);
+    _mm256_storeu_ps(out + 48, s6);
+    _mm256_storeu_ps(out + 56, s7);
+}
+
 static void fa_row_range(const fa_row_ctx *c, int64_t c0, int64_t c1) {
+    if (c->n == FA_NC && c0 == 0 && c1 == FA_NC) {
+        fa_row_wide(c);
+        return;
+    }
     const int64_t vec_end = c0 + ((c1 - c0) / FA_NR) * FA_NR;
     float *restrict out = c->out;
     int64_t k = 0;

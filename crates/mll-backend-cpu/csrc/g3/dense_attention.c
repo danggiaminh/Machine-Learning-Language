@@ -5,6 +5,7 @@
  * cấp phát động, không VLA, không biến toàn cục hay static ghi được.
  */
 #include "dense_attention.h"
+#include "attention_sse.h"
 
 #include <float.h>
 #include <math.h>
@@ -163,6 +164,57 @@ static void da_row_f64(const double *qa, const double *kb, const double *vb, dou
     (void)Sseen;
 }
 
+#if defined(__SSE2__)
+/* da_row_f32 cho f32 liền khối theo chiều D, trùng bit (xem attention_sse.h). */
+static void da_row_f32_sse(const float *qi, const float *k, const float *v, float *oi,
+                           int64_t Sseen, int64_t D, int64_t sk0, int64_t sv0, float sc) {
+    float s4[4];
+    float m = 0.0f;
+    float z = 0.0f;
+    int64_t j;
+    int64_t l;
+    int64_t d;
+    int stop = 0;
+
+    /* Max, dừng ở NaN đầu tiên từ j = 1. */
+    for (j = 0; j < Sseen && !stop; j += 4) {
+        int64_t n = Sseen - j < 4 ? Sseen - j : 4;
+        if (n == 4) {
+            _mm_storeu_ps(s4, _mm_mul_ps(_mm_set1_ps(sc), mll_att_dot4(qi, k + j * sk0, sk0, D)));
+        } else {
+            for (l = 0; l < n; ++l) s4[l] = sc * mll_att_dot1(qi, k + (j + l) * sk0, D);
+        }
+        for (l = 0; l < n && !stop; ++l) {
+            float s = s4[l];
+            if (j + l == 0) {
+                m = s;
+            } else if (s != s) {
+                m = s;
+                stop = 1;
+            } else if (s > m) {
+                m = s;
+            }
+        }
+    }
+    for (d = 0; d < D; ++d) oi[d] = 0.0f;
+    for (j = 0; j < Sseen; j += 4) {
+        int64_t n = Sseen - j < 4 ? Sseen - j : 4;
+        if (n == 4) {
+            _mm_storeu_ps(s4, _mm_mul_ps(_mm_set1_ps(sc), mll_att_dot4(qi, k + j * sk0, sk0, D)));
+        } else {
+            for (l = 0; l < n; ++l) s4[l] = sc * mll_att_dot1(qi, k + (j + l) * sk0, D);
+        }
+        for (l = 0; l < n; ++l) {
+            float u = s4[l] - m;
+            float e = expf(u);
+            z = z + e;
+            mll_att_axpy(oi, e, v + (j + l) * sv0, D);
+        }
+    }
+    for (d = 0; d < D; ++d) oi[d] = oi[d] / z;
+}
+#endif
+
 static void da_row_f32(int32_t dtype, const void *qa, const void *kb, const void *vb,
                        void *ob, int64_t L, int64_t Sseen, int64_t D,
                        int64_t sq0, int64_t sq1, int64_t sk0, int64_t sk1,
@@ -178,6 +230,13 @@ static void da_row_f32(int32_t dtype, const void *qa, const void *kb, const void
         for (d = 0; d < D; ++d) da_store_f32(dtype, ob, i * so0 + d * so1, 0.0f);
         return;
     }
+#if defined(__SSE2__)
+    if (dtype == MLL_F32 && sq1 == 1 && sk1 == 1 && sv1 == 1 && so1 == 1) {
+        da_row_f32_sse((const float *)qa + i * sq0, (const float *)kb, (const float *)vb,
+                       (float *)ob + i * so0, Sseen, D, sk0, sv0, sc);
+        return;
+    }
+#endif
     {
         float t = 0.0f;
         float p = da_load_f32(dtype, qa, i * sq0) * da_load_f32(dtype, kb, 0);

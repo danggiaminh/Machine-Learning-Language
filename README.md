@@ -177,7 +177,7 @@ Dòng `s: prompt 3 tokens, cache N/576 tokens` cho biết prompt dài bao nhiêu
 Cần có:
 
 - Linux x86_64 với glibc, CPU có AVX2 và FMA
-- Rust 1.89 trở lên
+- Rust 1.101.0 (`rust-toolchain.toml` ghim bản này; rustup tự tải)
 - GCC, make, git
 - OpenBLAS 0.3.29, bản một luồng dùng lõi Haswell
 - Không bắt buộc: Vulkan loader (`libvulkan.so.1`) và driver GPU, nếu muốn chạy [matmul trên GPU](#matmul-trên-gpu-vulkan-compute)
@@ -216,6 +216,15 @@ export LD_LIBRARY_PATH="$MLL_OPENBLAS_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 Để kiểm tra, chạy ví dụ `chain.mll` ở đầu trang.
 
+### 3. Build bản phát hành
+
+Các ví dụ dùng `cargo run` cho gọn, đó là bản dev. Để chạy việc thật, build bản phát hành (tối ưu toàn chương trình, lâu hơn):
+
+```sh
+cargo build --release --locked -p mll-cli
+./target/release/mll run chain.mll
+```
+
 ### Lỗi thường gặp
 
 | Thông báo | Nguyên nhân |
@@ -229,7 +238,7 @@ Lỗi trong chương trình `.mll` in mã ở dòng đầu và vị trí ở tr�
 ### Biến môi trường
 
 - `MLL_THREADS=N`: số luồng (1 là đơn luồng). Không đặt thì nhân ma trận ở làn `fast` dùng mọi lõi vật lý, phép tính từng phần tử trên tensor lớn dùng mọi luồng logic.
-- `MLL_KERNEL_PATH=ref|fast|gpu`: chọn làn kernel, mặc định `ref`. `ref` là làn chuẩn bit. `fast` dùng AVX2 và FMA, `gpu` đưa matmul lớn lên GPU; kết quả của hai làn này chỉ nằm trong dung sai so với `ref`.
+- `MLL_KERNEL_PATH=ref|fast|gpu`: chọn làn kernel. Không đặt thì chạy `fast`, hoặc `ref` nếu CPU thiếu AVX2, FMA hay F16C. `ref` là làn chuẩn bit. `fast` dùng AVX2 và FMA, `gpu` đưa matmul lớn lên GPU; kết quả của hai làn này chỉ nằm trong dung sai so với `ref`. Cần kết quả trùng bit giữa các máy thì đặt `MLL_KERNEL_PATH=ref`.
 - `MLL_VULKAN_DIR`: thư mục chứa `libvulkan.so.1`, dùng lúc build. Không đặt thì hỏi `ldconfig`.
 - `mll run --no-tensors`: in `...` thay cho giá trị tensor.
 
@@ -253,16 +262,18 @@ Kết quả GPU không trùng bit với `ref`. Mỗi phần tử lệch không q
 
 ### Tốc độ đã đo
 
-Intel HD Graphics 520, Mesa 26.1.1, CPU 2 lõi vật lý. Một matmul f32 vuông, so với OpenBLAS một luồng:
+Intel HD Graphics 520, Mesa 26.1.1, CPU 2 lõi vật lý, bản release, lấy lượt nhanh nhất trong 5 lượt. Một matmul f32 vuông, so với OpenBLAS một luồng:
 
 | M = K = N | CPU | GPU |
 |---|---|---|
-| 256 | 1,3 ms | 2,8 ms (dưới ngưỡng, `gpu` chạy CPU) |
-| 512 | 13 ms | 6,4 ms |
-| 1024 | 100 ms | 47 ms |
-| 2048 | 693 ms | 326 ms |
+| 256 | 0,38 ms | 0,9 ms (dưới ngưỡng, `gpu` chạy CPU) |
+| 512 | 3,0 ms | 4,7 ms |
+| 1024 | 25 ms | 14 ms |
+| 2048 | 194 ms | 101 ms |
 
-GPU tích hợp này **không nhanh hơn CPU dùng cả hai lõi**. Cả lượt `mll run` với 4 matmul 2048×2048: `ref` một luồng 3,1 s; `ref` với `MLL_THREADS=2` 1,7 s; `fast` 1,7 s; `gpu` 1,7 s. Ngưỡng 128 và 2²⁶ cũng chỉ đo trên máy này. GPU rời chưa được thử.
+Ở cỡ 512, matmul đã vượt ngưỡng nên chạy trên GPU dù GPU chậm hơn CPU.
+
+GPU tích hợp này **không nhanh hơn CPU dùng cả hai lõi**. Cả lượt `mll run` với 4 matmul 2048×2048: `ref` một luồng 0,81 s; `ref` với `MLL_THREADS=2` 0,46 s; `fast` 0,46 s; `gpu` 0,52 s. Ngưỡng 128 và 2²⁶ cũng chỉ đo trên máy này. GPU rời chưa được thử.
 
 ### Sửa shader
 

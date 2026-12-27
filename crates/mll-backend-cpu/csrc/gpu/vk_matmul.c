@@ -17,10 +17,13 @@
 #define VKM_TIMEOUT_NS ((uint64_t)60 * 1000000000u)
 #define VKM_MAX_DEVICES 16u
 #define VKM_MAX_FAMILIES 16u
-/* Cạnh khối C và đoạn K của một workgroup (matmul.comp), ô chép của vkm_pack, giới hạn chỉ số
- * 32 bit của shader. */
-#define VKM_TILE 16u
+/* Khối C (hàng, cột) của một workgroup (matmul.comp), bước chia submit theo K, số hàng chép một
+ * lượt của vkm_pack_b, giới hạn chỉ số 32 bit của shader. */
+#define VKM_ROWS 12
+#define VKM_COLS 32
 #define VKM_KBLOCK 32u
+/* Đoạn K của tấm đóng gói (matmul.comp). */
+#define VKM_KPANEL 256
 #define VKM_PACK 8
 #define VKM_INDEX_LIMIT ((uint64_t)1 << 31)
 
@@ -33,6 +36,7 @@ typedef struct vkm_push {
     uint32_t row_begin;
     uint32_t row_end;
     uint32_t accumulate;
+    uint32_t swap;
 } vkm_push;
 
 typedef struct vkm_ctx {
@@ -141,10 +145,9 @@ static int vkm_compute_family(mll_VkPhysicalDevice physical, uint32_t *family) {
     return 0;
 }
 
-/* Giới hạn mà matmul.comp và vkm_run cần: workgroup 4x4, 4 KiB shared, 32 byte push. */
+/* Giới hạn mà matmul.comp và vkm_run cần: workgroup 8x1, 36 byte push. */
 static int vkm_limits_ok(const mll_VkPhysicalDeviceLimits *l) {
-    return l->maxComputeWorkGroupInvocations >= 16u && l->maxComputeWorkGroupSize[0] >= 4u &&
-           l->maxComputeWorkGroupSize[1] >= 4u && l->maxComputeSharedMemorySize >= 4096u &&
+    return l->maxComputeWorkGroupInvocations >= 8u && l->maxComputeWorkGroupSize[0] >= 8u &&
            l->maxPushConstantsSize >= sizeof(vkm_push) && l->maxComputeWorkGroupCount[0] > 0u &&
            l->maxComputeWorkGroupCount[1] > 0u;
 }
@@ -474,10 +477,17 @@ static void vkm_barrier(mll_VkCommandBuffer cmd, uint32_t dst_stage, uint32_t ds
 static mll_status vkm_run(vkm_ctx *c, const vkm_push *push, mll_vk_error *err) {
     mll_VkCommandBufferBeginInfo begin = {0};
     mll_VkSubmitInfo submit = {0};
-    uint32_t groups_x = (push->n + VKM_TILE - 1u) / VKM_TILE;
-    uint32_t groups_y = (push->row_end - push->row_begin + VKM_TILE - 1u) / VKM_TILE;
+    uint32_t groups_x = (push->n + VKM_COLS - 1u) / VKM_COLS;
+    uint32_t groups_y = (push->row_end - push->row_begin + VKM_ROWS - 1u) / VKM_ROWS;
+    /* Ít hàng nhóm hơn tấm cột, hoặc hơn 64 tấm cột: cho x đếm hàng, để các workgroup chạy cùng
+     * lúc dùng chung ít tấm B hơn. Ngưỡng theo số đo trên HD 520. */
+    vkm_push local = *push;
     int32_t r;
 
+    local.swap = (groups_y < groups_x || groups_x > 64u) && groups_x <= c->max_groups_y &&
+                         groups_y <= c->max_groups_x
+                     ? 1u
+                     : 0u;
     begin.sType = MLL_VK_ST_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = MLL_VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     r = vkResetCommandBuffer(c->cmd, 0);
@@ -494,8 +504,9 @@ static mll_status vkm_run(vkm_ctx *c, const vkm_push *push, mll_vk_error *err) {
     vkCmdBindDescriptorSets(c->cmd, MLL_VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_layout, 0, 1,
                             &c->desc_set, 0, NULL);
     vkCmdPushConstants(c->cmd, c->pipe_layout, MLL_VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                       (uint32_t)sizeof *push, push);
-    vkCmdDispatch(c->cmd, groups_x, groups_y, 1);
+                       (uint32_t)sizeof local, &local);
+    vkCmdDispatch(c->cmd, local.swap != 0u ? groups_y : groups_x,
+                  local.swap != 0u ? groups_x : groups_y, 1);
     vkm_barrier(c->cmd, MLL_VK_PIPELINE_STAGE_HOST_BIT, MLL_VK_ACCESS_HOST_READ_BIT);
     r = vkEndCommandBuffer(c->cmd);
     if (r != MLL_VK_SUCCESS) {
@@ -531,14 +542,14 @@ static mll_status vkm_run_split(vkm_ctx *c, uint32_t m, uint32_t n, uint32_t k, 
     uint64_t mn = (uint64_t)m * n;
     uint64_t k_chunk = max_work / mn / VKM_KBLOCK * VKM_KBLOCK;
     uint64_t row_chunk = m;
-    uint64_t row_limit = (uint64_t)c->max_groups_y * VKM_TILE;
+    uint64_t row_limit = (uint64_t)c->max_groups_y * VKM_ROWS;
     vkm_push push = {0};
 
     if (k_chunk < VKM_KBLOCK) {
         k_chunk = VKM_KBLOCK;
-        row_chunk = max_work / ((uint64_t)n * VKM_KBLOCK) / VKM_TILE * VKM_TILE;
-        if (row_chunk < VKM_TILE) {
-            row_chunk = VKM_TILE;
+        row_chunk = max_work / ((uint64_t)n * VKM_KBLOCK) / VKM_ROWS * VKM_ROWS;
+        if (row_chunk < VKM_ROWS) {
+            row_chunk = VKM_ROWS;
         }
     }
     if (row_chunk > row_limit) {
@@ -566,32 +577,66 @@ static mll_status vkm_run_split(vkm_ctx *c, uint32_t m, uint32_t n, uint32_t k, 
 }
 
 /*
- * Đóng gói view rows x cols (stride s_row, s_col) thành hàng-chính rows x width, đệm 0 từ cột cols
- * tới width. View hàng-chính (s_col = 1) chép bằng memcpy từng hàng; view chuyển vị chép theo ô
- * VKM_PACK để đọc stride lớn đỡ trượt cache.
+ * Đóng gói A (m x k) theo đoạn K (VKM_KPANEL), trong đoạn theo tấm VKM_ROWS hàng, trong tấm là
+ * [qlen][VKM_ROWS] vec4; hàng ngoài m và phần tử K ngoài k đệm 0. Ghi tuần tự vào đích.
  */
-static void vkm_pack(float *dst, const float *src, int64_t rows, int64_t cols, int64_t width,
-                     int64_t s_row, int64_t s_col) {
-    for (int64_t r0 = 0; r0 < rows; r0 += VKM_PACK) {
-        int64_t r1 = r0 + VKM_PACK < rows ? r0 + VKM_PACK : rows;
+static void vkm_pack_a(float *dst, const float *src, int64_t m, int64_t k, int64_t s_row,
+                       int64_t s_col) {
+    int64_t kq = (k + 3) / 4;
 
-        if (s_col == 1) {
-            for (int64_t r = r0; r < r1; r++) {
-                memcpy(dst + r * width, src + r * s_row, (size_t)cols * sizeof(float));
-            }
-        } else {
-            for (int64_t c0 = 0; c0 < cols; c0 += VKM_PACK) {
-                int64_t c1 = c0 + VKM_PACK < cols ? c0 + VKM_PACK : cols;
+    for (int64_t q0 = 0; q0 < kq; q0 += VKM_KPANEL / 4) {
+        int64_t q1 = q0 + VKM_KPANEL / 4 < kq ? q0 + VKM_KPANEL / 4 : kq;
 
-                for (int64_t r = r0; r < r1; r++) {
-                    for (int64_t i = c0; i < c1; i++) {
-                        dst[r * width + i] = src[r * s_row + i * s_col];
+        for (int64_t p0 = 0; p0 < m; p0 += VKM_ROWS) {
+            for (int64_t q = q0; q < q1; q++) {
+                for (int64_t r = p0; r < p0 + VKM_ROWS; r++, dst += 4) {
+                    if (s_col == 1 && r < m && q * 4 + 4 <= k) {
+                        memcpy(dst, src + r * s_row + q * 4, 4 * sizeof(float));
+                        continue;
+                    }
+                    for (int64_t j = 0; j < 4; j++) {
+                        int64_t i = q * 4 + j;
+
+                        dst[j] = r < m && i < k ? src[r * s_row + i * s_col] : 0.0f;
                     }
                 }
             }
         }
-        for (int64_t r = r0; r < r1; r++) {
-            memset(dst + r * width + cols, 0, (size_t)(width - cols) * sizeof(float));
+    }
+}
+
+/*
+ * Đóng gói B (k x n) theo đoạn K (VKM_KPANEL), trong đoạn theo tấm VKM_COLS cột, trong tấm là các
+ * hàng liền; cột ngoài n đệm 0.
+ */
+static void vkm_pack_b(float *dst, const float *src, int64_t k, int64_t n, int64_t s_row,
+                       int64_t s_col) {
+    int64_t np = (n + VKM_COLS - 1) / VKM_COLS;
+
+    for (int64_t k0 = 0; k0 < k; k0 += VKM_KPANEL) {
+        int64_t len = k - k0 < VKM_KPANEL ? k - k0 : VKM_KPANEL;
+        float *chunk = dst + k0 * np * VKM_COLS;
+
+        for (int64_t r0 = 0; r0 < len; r0 += VKM_PACK) {
+            int64_t r1 = r0 + VKM_PACK < len ? r0 + VKM_PACK : len;
+
+            for (int64_t p = 0; p < np; p++) {
+                int64_t cols = n - p * VKM_COLS < VKM_COLS ? n - p * VKM_COLS : VKM_COLS;
+
+                for (int64_t r = r0; r < r1; r++) {
+                    float *to = chunk + (p * len + r) * VKM_COLS;
+                    const float *from = src + (k0 + r) * s_row + p * VKM_COLS * s_col;
+
+                    if (s_col == 1) {
+                        memcpy(to, from, (size_t)cols * sizeof(float));
+                    } else {
+                        for (int64_t i = 0; i < cols; i++) {
+                            to[i] = from[i * s_col];
+                        }
+                    }
+                    memset(to + cols, 0, (size_t)(VKM_COLS - cols) * sizeof(float));
+                }
+            }
         }
     }
 }
@@ -599,6 +644,11 @@ static void vkm_pack(float *dst, const float *src, int64_t rows, int64_t cols, i
 /* Chép C hàng-chính liền khối về view của out: ghi đúng các phần tử của view, không chạm phần đệm. */
 static void vkm_scatter(float *dst, const float *src, int64_t rows, int64_t cols, int64_t s_row,
                         int64_t s_col) {
+    /* Đích liền khối: một memcpy lớn để libc ghi không qua cache. */
+    if (s_col == 1 && s_row == cols) {
+        memcpy(dst, src, (size_t)(rows * cols) * sizeof(float));
+        return;
+    }
     for (int64_t r = 0; r < rows; r++) {
         const float *from = src + r * cols;
         float *to = dst + r * s_row;
@@ -635,8 +685,9 @@ MLL_API mll_status mll_vk_matmul(void *ctx, const mll_tensor *out, const mll_ten
     int64_t m = 0;
     int64_t n = 0;
     int64_t k = 0;
-    int64_t kp;
+    int64_t mp;
     int64_t np;
+    int64_t kp;
     uint64_t offset[3];
     uint64_t range[3];
     mll_status st;
@@ -656,14 +707,16 @@ MLL_API mll_status mll_vk_matmul(void *ctx, const mll_tensor *out, const mll_ten
     if (c->device == NULL || c->broken != 0) {
         return vkm_fail(err, MLL_VK_STAGE_BROKEN, MLL_VK_SUCCESS);
     }
-    /* Shader đọc A, B theo vec4: hàng của hai bản đóng gói đệm lên bội 4. */
+    /* Kích thước đã đệm của hai bản đóng gói: A theo tấm VKM_ROWS hàng và vec4 của K, B theo tấm
+     * VKM_COLS cột. */
     kp = (k + 3) / 4 * 4;
-    np = (n + 3) / 4 * 4;
-    if (!vkm_fits(c, m, kp) || !vkm_fits(c, k, np) || !vkm_fits(c, m, n) ||
-        ((uint64_t)n + VKM_TILE - 1u) / VKM_TILE > c->max_groups_x) {
+    mp = (m + VKM_ROWS - 1) / VKM_ROWS * VKM_ROWS;
+    np = (n + VKM_COLS - 1) / VKM_COLS * VKM_COLS;
+    if (!vkm_fits(c, mp, kp) || !vkm_fits(c, k, np) || !vkm_fits(c, m, n) ||
+        ((uint64_t)n + VKM_COLS - 1u) / VKM_COLS > c->max_groups_x) {
         return MLL_E_UNSUPPORTED;
     }
-    range[0] = (uint64_t)m * (uint64_t)kp * sizeof(float);
+    range[0] = (uint64_t)mp * (uint64_t)kp * sizeof(float);
     range[1] = (uint64_t)k * (uint64_t)np * sizeof(float);
     range[2] = (uint64_t)m * (uint64_t)n * sizeof(float);
     offset[0] = 0;
@@ -673,10 +726,10 @@ MLL_API mll_status mll_vk_matmul(void *ctx, const mll_tensor *out, const mll_ten
     if (st != MLL_OK) {
         return st;
     }
-    vkm_pack((float *)(void *)(c->mapped + offset[0]), (const float *)x.data, m, k, kp,
-             x.stride[0], x.stride[1]);
-    vkm_pack((float *)(void *)(c->mapped + offset[1]), (const float *)y.data, k, n, np,
-             y.stride[0], y.stride[1]);
+    vkm_pack_a((float *)(void *)(c->mapped + offset[0]), (const float *)x.data, m, k, x.stride[0],
+               x.stride[1]);
+    vkm_pack_b((float *)(void *)(c->mapped + offset[1]), (const float *)y.data, k, n, y.stride[0],
+               y.stride[1]);
     vkm_bind_ranges(c, offset, range);
     st = vkm_run_split(c, (uint32_t)m, (uint32_t)n, (uint32_t)k, max_work, err);
     if (st != MLL_OK) {

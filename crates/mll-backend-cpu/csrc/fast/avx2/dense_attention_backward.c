@@ -28,9 +28,11 @@
  * giữ con trỏ nào sau khi trả về.
  */
 #include "g6/dense_attention_bwd.h"
+#include "common/mll_expf.h"
 
 #include <float.h>
 #include <math.h>
+#include <string.h>
 
 #include <immintrin.h>
 
@@ -497,32 +499,6 @@ static float fdb_delta(const float *g, const float *a, float z, int64_t n) {
     return t;
 }
 
-/* Một j của lượt cuối: ca += gk * kj, ak += gk * qi, av += pj * goi. ca, ak,
- * av là ba đoạn rời nhau của ws (cache D, acc_k, acc_v) và không giao input
- * nào (cổng bước 12), nên thứ tự nạp/ghi giữa ba mảng không đổi kết quả. */
-static void fdb_axpy3(float *ca, float *ak, float *av, float gk, float pj, const float *kj,
-                      const float *qi, const float *goi, int64_t n) {
-    const __m256 vg = _mm256_set1_ps(gk);
-    const __m256 vp = _mm256_set1_ps(pj);
-    int64_t d = 0;
-    for (; d + 8 <= n; d += 8) {
-        _mm256_storeu_ps(ca + d,
-                         _mm256_fmadd_ps(vg, _mm256_loadu_ps(kj + d), _mm256_loadu_ps(ca + d)));
-        _mm256_storeu_ps(ak + d,
-                         _mm256_fmadd_ps(vg, _mm256_loadu_ps(qi + d), _mm256_loadu_ps(ak + d)));
-        _mm256_storeu_ps(av + d,
-                         _mm256_fmadd_ps(vp, _mm256_loadu_ps(goi + d), _mm256_loadu_ps(av + d)));
-    }
-    for (; d < n; ++d) {
-        float termq = gk * kj[d];
-        float termk = gk * qi[d];
-        float termv = pj * goi[d];
-        ca[d] = ca[d] + termq;
-        ak[d] = ak[d] + termk;
-        av[d] = av[d] + termv;
-    }
-}
-
 /* y[d] = y[d] + x[d] (bộ cộng hàng của grad_q cộng vào ô đích một lần). */
 static void fdb_add_into(float *y, const float *x, int64_t n) {
     int64_t d = 0;
@@ -539,71 +515,259 @@ static void fdb_zero(float *y, int64_t n) {
     for (d = 0; d < n; ++d) y[d] = 0.0f;
 }
 
-/*
- * Một hàng i (khuôn dab_row_f32 của ref, f32, chiều cuối liên tiếp). qi,
- * goi, gqi trỏ hàng i của q, grad_out, grad_q; kb, vb trỏ lát của k, v;
- * akb, avb trỏ acc_k, acc_v đã dời tới offset vật lý của lát k, v (như
- * k_off, v_off của ref). seen >= 1 ở mọi lời gọi (S >= 1).
- */
-static void fdb_row(const float *qi, const float *kb, const float *vb, const float *goi,
-                    float *gqi, float *akb, float *avb, float *cache_s, float *cache_a,
-                    int64_t seen, int64_t D, int64_t sk0, int64_t sv0, float sc) {
-    float m;
-    float z = 0.0f;
-    float delta;
-    int64_t j;
+/* Số hàng i tối đa gom trong một khối khi workspace đủ rộng. */
+#define FDB_ROWS 8
 
-    if (seen <= 0) {
-        return;
+/* t[0] = fdb_dot(a0, b, n), t[1] = fdb_dot(a1, b, n), trùng bit: mỗi hàng giữ
+ * đúng bốn bộ cộng và thứ tự của fdb_dot, b chỉ nạp một lần cho cả hai. */
+static void fdb_dot2(const float *a0, const float *a1, const float *b, int64_t n, float *t) {
+    __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
+    __m256 c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+    __m256 e0 = _mm256_setzero_ps(), e1 = _mm256_setzero_ps();
+    __m256 e2 = _mm256_setzero_ps(), e3 = _mm256_setzero_ps();
+    int64_t d = 0;
+    float t0, t1;
+
+    for (; d + 32 <= n; d += 32) {
+        const __m256 b0 = _mm256_loadu_ps(b + d), b1 = _mm256_loadu_ps(b + d + 8);
+        const __m256 b2 = _mm256_loadu_ps(b + d + 16), b3 = _mm256_loadu_ps(b + d + 24);
+        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + d), b0, c0);
+        e0 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + d), b0, e0);
+        c1 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + d + 8), b1, c1);
+        e1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + d + 8), b1, e1);
+        c2 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + d + 16), b2, c2);
+        e2 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + d + 16), b2, e2);
+        c3 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + d + 24), b3, c3);
+        e3 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + d + 24), b3, e3);
     }
-    /* s_j = sc * <q[i], k[j]> cho mọi j < seen. */
-    for (j = 0; j < seen; ++j) {
-        float t = fdb_dot(qi, kb + j * sk0, D);
-        cache_s[j] = sc * t;
+    for (; d + 8 <= n; d += 8) {
+        const __m256 b0 = _mm256_loadu_ps(b + d);
+        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + d), b0, c0);
+        e0 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + d), b0, e0);
     }
-    /* m theo đúng khuôn ref: s_0 rồi j tăng, NaN đầu tiên dừng vòng và làm
-     * m NaN (ref không tính s_j sau điểm đó; ở đây có tính nhưng m NaN nên
-     * mọi u, e của hàng đều NaN như ref). */
-    m = cache_s[0];
-    for (j = 1; j < seen; ++j) {
-        float s = cache_s[j];
-        if (s != s) {
-            m = s;
-            break;
+    t0 = fdb_hsum8(_mm256_add_ps(_mm256_add_ps(c0, c1), _mm256_add_ps(c2, c3)));
+    t1 = fdb_hsum8(_mm256_add_ps(_mm256_add_ps(e0, e1), _mm256_add_ps(e2, e3)));
+    for (; d < n; ++d) {
+        float p0 = a0[d] * b[d];
+        float p1 = a1[d] * b[d];
+        t0 = t0 + p0;
+        t1 = t1 + p1;
+    }
+    t[0] = t0;
+    t[1] = t1;
+}
+
+/* y[d] cộng lần lượt c[t] * x[t][d], t = 0..m-1 (m là 4 hoặc 8): như m lần
+ * fdb_axpy liên tiếp, nhưng y chỉ nạp và ghi một lần. */
+static inline __attribute__((always_inline)) void fdb_axpym(float *y, const float *c,
+                                                            const float *const *x, const int m,
+                                                            int64_t n) {
+    __m256 vc[FDB_ROWS];
+    int64_t d = 0;
+    int t;
+
+    for (t = 0; t < m; ++t) vc[t] = _mm256_set1_ps(c[t]);
+    for (; d + 8 <= n; d += 8) {
+        __m256 acc = _mm256_loadu_ps(y + d);
+        for (t = 0; t < m; ++t) acc = _mm256_fmadd_ps(vc[t], _mm256_loadu_ps(x[t] + d), acc);
+        _mm256_storeu_ps(y + d, acc);
+    }
+    for (; d < n; ++d) {
+        float acc = y[d];
+        for (t = 0; t < m; ++t) {
+            float w = c[t] * x[t][d];
+            acc = acc + w;
         }
-        if (s > m) m = s;
+        y[d] = acc;
     }
-    /* e_j = expf(s_j - m) tại chỗ, z cộng theo j tăng dần từ +0. */
-    for (j = 0; j < seen; ++j) {
-        float u = cache_s[j] - m;
-        float e = expf(u);
-        cache_s[j] = e;
-        z = z + e;
+}
+
+/* y += c[t] * x[t] với t = 0..m-1 theo thứ tự, m bất kỳ. */
+static void fdb_axpy_many(float *y, const float *c, const float *const *x, int64_t m, int64_t n) {
+    for (; m >= 8; m -= 8, c += 8, x += 8) fdb_axpym(y, c, x, 8, n);
+    if (m >= 4) {
+        fdb_axpym(y, c, x, 4, n);
+        m -= 4;
+        c += 4;
+        x += 4;
     }
-    /* out[i,:] dựng lại trong cache_a (a = sum_j e_j v_j), delta = <gO[i], a / z>. */
-    fdb_zero(cache_a, D);
-    for (j = 0; j < seen; ++j) {
-        fdb_axpy(cache_a, cache_s[j], vb + j * sv0, D);
+    for (; m > 0; --m, ++c, ++x) fdb_axpy(y, c[0], x[0], n);
+}
+
+/* out[r] = fdb_dot(a[r], b, n) cho r = r0 .. r1 - 1. */
+static void fdb_dots(const float *const *a, const float *b, int64_t n, int64_t r0, int64_t r1,
+                     float *out) {
+    int64_t r = r0;
+    for (; r + 2 <= r1; r += 2) fdb_dot2(a[r], a[r + 1], b, n, out + r);
+    if (r < r1) out[r] = fdb_dot(a[r], b, n);
+}
+
+/* Một khối hàng của một lát: kb, vb trỏ lát của k, v; akb, avb trỏ acc_k,
+ * acc_v đã dời tới offset vật lý của lát đó. Hàng đệm r nằm tại
+ * cache + r * row_floats: s_floats float cho điểm rồi D float cho bộ cộng. */
+typedef struct {
+    const float *qa, *kb, *vb, *goa;
+    float *gqa, *akb, *avb, *cache;
+    int64_t row_floats, s_floats, S, D, sq0, so0, sgq0, sk0, sv0;
+    int32_t is_causal;
+    float sc;
+} fdb_slice;
+
+/*
+ * Các hàng ii .. ii + n - 1 (khuôn dab_row_f32 của ref, f32, chiều cuối liên
+ * tiếp). Vòng j nằm ngoài vòng hàng để mỗi k[j], v[j], acc_k[j], acc_v[j] chỉ
+ * đi qua bộ nhớ đệm một lần cho cả khối. Thứ tự cộng vào từng phần tử như khi
+ * n = 1: theo j tăng trong một hàng, theo hàng tăng ở acc_k[j] và acc_v[j].
+ * n > 1 đòi các hàng của k và của v rời nhau (xem fdb_block_rows).
+ */
+static void fdb_block(const fdb_slice *c, int64_t ii, int64_t n) {
+    const int64_t D = c->D;
+    const float *qs[FDB_ROWS];
+    const float *gos[FDB_ROWS];
+    float *cache[FDB_ROWS];
+    int64_t seen[FDB_ROWS];
+    float z[FDB_ROWS];
+    float delta[FDB_ROWS];
+    /* Hệ số grad_q của tối đa 4 j liên tiếp, chờ cộng một lượt. */
+    float gk4[FDB_ROWS][4];
+    const float *k4[4];
+    int64_t last;
+    int64_t first;
+    int64_t j;
+    int64_t r;
+
+    for (r = 0; r < n; ++r) {
+        qs[r] = c->qa + (ii + r) * c->sq0;
+        gos[r] = c->goa + (ii + r) * c->so0;
+        cache[r] = c->cache + r * c->row_floats;
+        seen[r] = c->S;
+        if (c->is_causal != 0 && ii + r + 1 < c->S) seen[r] = ii + r + 1;
     }
-    delta = fdb_delta(goi, cache_a, z, D);
-    /* Một lượt j tăng dần: cache_a thành bộ cộng hàng của grad_q. */
-    fdb_zero(cache_a, D);
-    for (j = 0; j < seen; ++j) {
-        float pj = cache_s[j] / z;
-        float dj = fdb_dot(goi, vb + j * sv0, D);
-        float dsj = pj * (dj - delta);
-        float gk = dsj * sc;
-        fdb_axpy3(cache_a, akb + j * sk0, avb + j * sv0, gk, pj, kb + j * sk0, qi, goi, D);
+    last = seen[n - 1];
+    /* seen không giảm theo r: các hàng còn dùng j là đoạn r = first .. n - 1.
+     * s_j = sc * <q[i], k[j]> cho mọi j < seen. */
+    for (j = 0, first = 0; j < last; ++j) {
+        float t[FDB_ROWS];
+        while (seen[first] <= j) ++first;
+        fdb_dots(qs, c->kb + j * c->sk0, D, first, n, t);
+        for (r = first; r < n; ++r) cache[r][j] = c->sc * t[r];
     }
-    fdb_add_into(gqi, cache_a, D);
+    for (r = 0; r < n; ++r) {
+        float *cache_s = cache[r];
+        /* m theo đúng khuôn ref: s_0 rồi j tăng, NaN đầu tiên dừng vòng và làm
+         * m NaN (ref không tính s_j sau điểm đó; ở đây có tính nhưng m NaN nên
+         * mọi u, e của hàng đều NaN như ref). */
+        float m = cache_s[0];
+        float sum = 0.0f;
+        for (j = 1; j < seen[r]; ++j) {
+            float s = cache_s[j];
+            if (s != s) {
+                m = s;
+                break;
+            }
+            if (s > m) m = s;
+        }
+        /* e_j = expf(s_j - m) tại chỗ, z cộng theo j tăng dần từ +0. */
+        for (j = 0; j + 8 <= seen[r]; j += 8) {
+            int t;
+            _mm256_storeu_ps(cache_s + j, mll_expf8(_mm256_sub_ps(_mm256_loadu_ps(cache_s + j),
+                                                                 _mm256_set1_ps(m))));
+            for (t = 0; t < 8; ++t) sum = sum + cache_s[j + t];
+        }
+        for (; j < seen[r]; ++j) {
+            float u = cache_s[j] - m;
+            float e = expf(u);
+            cache_s[j] = e;
+            sum = sum + e;
+        }
+        z[r] = sum;
+        fdb_zero(cache_s + c->s_floats, D);
+    }
+    /* out[i,:] dựng lại (a = sum_j e_j v_j), delta = <gO[i], a / z>. */
+    for (r = 0; r < n; ++r) {
+        float *cache_a = cache[r] + c->s_floats;
+        for (j = 0; j + 4 <= seen[r]; j += 4) {
+            const float *v4[4];
+            int t;
+            for (t = 0; t < 4; ++t) v4[t] = c->vb + (j + t) * c->sv0;
+            fdb_axpym(cache_a, cache[r] + j, v4, 4, D);
+        }
+        for (; j < seen[r]; ++j) fdb_axpy(cache_a, cache[r][j], c->vb + j * c->sv0, D);
+        delta[r] = fdb_delta(gos[r], cache_a, z[r], D);
+        fdb_zero(cache_a, D);
+    }
+    /* Một lượt j tăng dần: cache_a thành bộ cộng hàng của grad_q, cộng theo
+     * từng nhóm 4 j; acc_k[j], acc_v[j] nhận mọi hàng của khối một lượt. */
+    for (j = 0, first = 0; j < last; ++j) {
+        const float *vj = c->vb + j * c->sv0;
+        const int64_t slot = j & 3;
+        float dj[FDB_ROWS];
+        float gk[FDB_ROWS];
+        float pj[FDB_ROWS];
+
+        while (seen[first] <= j) ++first;
+        k4[slot] = c->kb + j * c->sk0;
+        fdb_dots(gos, vj, D, first, n, dj);
+        for (r = first; r < n; ++r) {
+            float dsj;
+            pj[r] = cache[r][j] / z[r];
+            dsj = pj[r] * (dj[r] - delta[r]);
+            gk[r] = dsj * c->sc;
+            gk4[r][slot] = gk[r];
+        }
+        fdb_axpy_many(c->akb + j * c->sk0, gk + first, qs + first, n - first, D);
+        fdb_axpy_many(c->avb + j * c->sv0, pj + first, gos + first, n - first, D);
+        if (slot == 3 || j + 1 == last) {
+            const int64_t base = j - slot;
+            for (r = 0; r < n; ++r) {
+                /* Hàng r dùng các j < seen[r] của nhóm này (có thể đã hết
+                 * giữa nhóm nên không bắt đầu từ first). */
+                int64_t m = seen[r] - base;
+                if (m > slot + 1) m = slot + 1;
+                if (m > 0) fdb_axpy_many(cache[r] + c->s_floats, gk4[r], k4, m, D);
+            }
+        }
+    }
+    for (r = 0; r < n; ++r) {
+        fdb_add_into(c->gqa + (ii + r) * c->sgq0, cache[r] + c->s_floats, D);
+    }
+}
+
+/* Số hàng gom được trong ws_bytes. Gom đổi thứ tự (hàng, j) nên chỉ an toàn
+ * khi hai j khác nhau không chung ô acc_k, acc_v (k, v không broadcast theo
+ * hàng). */
+static int64_t fdb_block_rows(const fdb_plan *p, size_t ws_bytes, int64_t sk0, int64_t sv0) {
+    const size_t need = fdb_ws_need_f32(p->span_k, p->span_v, p->S, p->D);
+    const size_t row = fdb_segment(p->S, sizeof(float)) + fdb_segment(p->D, sizeof(float));
+    size_t extra;
+
+    if (sk0 < p->D || sv0 < p->D || ws_bytes <= need) return 1;
+    extra = (ws_bytes - need) / row;
+    return extra >= FDB_ROWS - 1 ? FDB_ROWS : 1 + (int64_t)extra;
+}
+
+/* Số phần tử nếu t xếp đặc (hàng nối hàng, không khe), ngược lại -1. */
+static int64_t fdb_dense_numel(const mll_tensor *t) {
+    int64_t n = 1;
+    int32_t dd;
+    for (dd = t->ndim - 1; dd >= 0; --dd) {
+        if (t->shape[dd] != 1 && t->stride[dd] != n) return -1;
+        n *= t->shape[dd];
+    }
+    return n;
 }
 
 /* Zero-fill mọi ô logic của t (f32, có phần tử) theo stride của nó (ref). */
 static void fdb_zero_out(const mll_tensor *t) {
     float *base = (float *)t->data;
+    const int64_t dense = fdb_dense_numel(t);
     int64_t idxz[MLL_MAX_DIMS];
     int64_t oz = 0;
     int32_t dd;
+    if (dense >= 0) {
+        memset(base, 0, (size_t)dense * sizeof(float));
+        return;
+    }
     for (dd = 0; dd < MLL_MAX_DIMS; ++dd) idxz[dd] = 0;
     for (;;) {
         base[oz] = 0.0f;
@@ -631,6 +795,13 @@ static void fdb_scatter(const mll_tensor *out, const mll_tensor *src, const floa
     int64_t oz = 0;
     int64_t oa;
     int32_t dd;
+    const int64_t dense = fdb_dense_numel(out);
+    int same = dense >= 0;
+    for (dd = 0; same && dd < out->ndim; ++dd) same = src->stride[dd] == out->stride[dd];
+    if (same) {
+        memcpy(base, acc, (size_t)dense * sizeof(float));
+        return;
+    }
     for (dd = 0; dd < MLL_MAX_DIMS; ++dd) idxz[dd] = 0;
     for (;;) {
         oa = 0;
@@ -652,7 +823,8 @@ static void fdb_scatter(const mll_tensor *out, const mll_tensor *src, const floa
 }
 
 /* Bước 13 của ref cho f32 trên thân vector; chỉ gọi sau fdb_gate = 1. */
-static void fdb_run(const fdb_plan *p, const mll_tensor **t, int32_t is_causal, void *ws) {
+static void fdb_run(const fdb_plan *p, const mll_tensor **t, int32_t is_causal, void *ws,
+                    size_t ws_bytes) {
     const mll_tensor *gq = t[0];
     const mll_tensor *gk = t[1];
     const mll_tensor *gv = t[2];
@@ -667,13 +839,14 @@ static void fdb_run(const fdb_plan *p, const mll_tensor **t, int32_t is_causal, 
     float *acc_k = (float *)wsb;
     float *acc_v = (float *)(wsb + seg_k);
     float *cache_s = (float *)(wsb + seg_k + seg_v);
-    float *cache_a = (float *)(wsb + seg_k + seg_v + seg_s);
     const float scf = (float)p->scale;
     const int64_t sq0 = qq->stride[qq->ndim - 2];
     const int64_t sk0 = kk->stride[kk->ndim - 2];
     const int64_t sv0 = vv->stride[vv->ndim - 2];
     const int64_t so0 = go->stride[go->ndim - 2];
     const int64_t sgq0 = gq->stride[gq->ndim - 2];
+    const int64_t rows = fdb_block_rows(p, ws_bytes, sk0, sv0);
+    fdb_slice c;
     int64_t idx[MLL_MAX_DIMS];
     int64_t qo = 0, ko = 0, vo = 0, oo = 0, gqo = 0;
     int64_t flat;
@@ -683,20 +856,29 @@ static void fdb_run(const fdb_plan *p, const mll_tensor **t, int32_t is_causal, 
     fdb_zero(acc_v, p->span_v);
     fdb_zero_out(gq);
     for (d = 0; d < MLL_MAX_DIMS; ++d) idx[d] = 0;
+    c.cache = cache_s;
+    c.s_floats = (int64_t)(seg_s / sizeof(float));
+    c.row_floats = (int64_t)((seg_s + fdb_segment(p->D, sizeof(float))) / sizeof(float));
+    c.S = p->S;
+    c.D = p->D;
+    c.sq0 = sq0;
+    c.so0 = so0;
+    c.sgq0 = sgq0;
+    c.sk0 = sk0;
+    c.sv0 = sv0;
+    c.is_causal = is_causal;
+    c.sc = scf;
     for (flat = 0; flat < p->batch_numel; ++flat) {
-        const float *qa = (const float *)qq->data + qo;
-        const float *kb = (const float *)kk->data + ko;
-        const float *vb = (const float *)vv->data + vo;
-        const float *gob = (const float *)go->data + oo;
-        float *gqb = (float *)gq->data + gqo;
         int64_t ii;
-        for (ii = 0; ii < p->L; ++ii) {
-            int64_t seen = p->S;
-            if (is_causal != 0 && ii + 1 < seen) {
-                seen = ii + 1;
-            }
-            fdb_row(qa + ii * sq0, kb, vb, gob + ii * so0, gqb + ii * sgq0, acc_k + ko,
-                    acc_v + vo, cache_s, cache_a, seen, p->D, sk0, sv0, scf);
+        c.qa = (const float *)qq->data + qo;
+        c.kb = (const float *)kk->data + ko;
+        c.vb = (const float *)vv->data + vo;
+        c.goa = (const float *)go->data + oo;
+        c.gqa = (float *)gq->data + gqo;
+        c.akb = acc_k + ko;
+        c.avb = acc_v + vo;
+        for (ii = 0; ii < p->L; ii += rows) {
+            fdb_block(&c, ii, p->L - ii < rows ? p->L - ii : rows);
         }
         d = p->batch_ndim - 1;
         while (d >= 0) {
@@ -731,9 +913,24 @@ MLL_API size_t mll_dense_attention_backward_avx2_workspace(const mll_tensor *gra
                                                            const mll_tensor *q,
                                                            const mll_tensor *k,
                                                            const mll_tensor *v) {
-    /* Cùng need với ref ở mọi mô tả: thân vector dùng đúng bố cục f32 của ref,
-     * mọi trường hợp khác chạy chính kernel ref. */
-    return mll_dense_attention_backward_workspace(grad_q, grad_k, grad_v, grad_out, q, k, v);
+    /* Cổng của kernel chỉ đòi need của ref (bố cục f32 của ref là hàng đệm đầu
+     * tiên); ở đây xin thêm FDB_ROWS - 1 hàng đệm để thân vector gom hàng. */
+    const size_t base =
+        mll_dense_attention_backward_workspace(grad_q, grad_k, grad_v, grad_out, q, k, v);
+    fdb_plan p;
+    size_t extra;
+
+    if (base == 0u || grad_q == NULL || grad_k == NULL || grad_v == NULL || grad_out == NULL ||
+        q == NULL || k == NULL || v == NULL) {
+        return base;
+    }
+    if (fdb_plan_shape(grad_q, grad_k, grad_v, grad_out, q, k, v, 1.0, &p) != MLL_OK ||
+        p.dtype != MLL_F32 || p.S < 1 || p.D < 1) {
+        return base;
+    }
+    extra = fdb_segment(p.S, sizeof(float)) + fdb_segment(p.D, sizeof(float));
+    if (extra > (SIZE_MAX - base) / (FDB_ROWS - 1)) return base;
+    return base + (FDB_ROWS - 1) * extra;
 }
 
 MLL_API mll_status mll_dense_attention_backward_avx2(const mll_tensor *grad_q,
@@ -764,6 +961,6 @@ MLL_API mll_status mll_dense_attention_backward_avx2(const mll_tensor *grad_q,
         return mll_dense_attention_backward(t[0], t[1], t[2], t[3], t[4], t[5], t[6], scale,
                                             is_causal, ws, ws_bytes);
     }
-    fdb_run(&p, t, is_causal, ws);
+    fdb_run(&p, t, is_causal, ws, ws_bytes);
     return MLL_OK;
 }

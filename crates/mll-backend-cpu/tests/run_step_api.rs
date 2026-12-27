@@ -6,14 +6,14 @@
 //! `harness = false` (Cargo.toml): libtest chạy ca trên nhiều luồng, mà
 //! `blas_init::init` chỉ nhận tiến trình đúng 1 luồng. File này dùng `main`
 //! riêng (mẫu tests/matmul_runtime_shapes.rs): init BLAS trên luồng chính
-//! trước mọi việc khác, rồi chạy tuần tự năm ca qua `catch_unwind`. Init hỏng
+//! trước mọi việc khác, rồi chạy tuần tự sáu ca qua `catch_unwind`. Init hỏng
 //! thì in FAIL và thoát mã 2; ca hỏng thì in `FAIL tên: lý do`, thoát mã 1 cuối
 //! lượt. Chỉ `main` gọi `blas_init::init`.
 
 use mll_backend_cpu::blas_init::{WarmupBuffer, init as blas_init};
 use mll_backend_cpu::dispatch::{
-    BINARY_PARALLEL_MIN_NUMEL, DispatchError, StepRunOptions, TensorBinding, require_blas_ready,
-    run_step,
+    BINARY_PARALLEL_MIN_NUMEL, DispatchError, PreparedStep, StepRunOptions, TensorBinding,
+    require_blas_ready, run_step,
 };
 use mll_backend_cpu::paged_pool::PoolMemory;
 use mll_backend_cpu::thread_pool::ThreadPool;
@@ -1820,7 +1820,7 @@ fn run_step_thread_pool_without_paged_pool() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Điểm vào (harness = false): init BLAS trước mọi ca, rồi chạy tuần tự năm ca.
+// Điểm vào (harness = false): init BLAS trước mọi ca, rồi chạy tuần tự sáu ca.
 // ---------------------------------------------------------------------------------------------
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1831,6 +1831,50 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     } else {
         "panic không rõ thông điệp".to_string()
     }
+}
+
+/// Ca 6: chuẩn bị một lần rồi chạy hai lượt. Lượt hai đổi `a` trong arena:
+/// out = a + b = [10,20,30,40] + [2,4,8,4] = [12,24,38,44]; topk đọc `x` giữ nguyên.
+fn prepared_step_runs_again_on_new_data() {
+    let plan = order_plan();
+    let bindings = order_bindings();
+    let mut arena = build_arena(
+        &plan,
+        &[
+            ("a", Data::Float(vec![1.0, 2.0, 3.0, 4.0])),
+            ("b", Data::Float(vec![2.0, 4.0, 8.0, 4.0])),
+            ("x", Data::Float((1..=8).map(|v| v as f32).collect())),
+        ],
+    );
+    let base = arena.as_mut_ptr();
+    // SAFETY: plan, bindings và arena sống hết đời `step`; arena không đổi địa chỉ.
+    let step = unsafe { PreparedStep::new(&plan, &bindings, base as *mut c_void) };
+    let mut seen = Vec::new();
+    for (round, out) in [[3.0, 6.0, 11.0, 8.0], [12.0, 24.0, 38.0, 44.0]]
+        .iter()
+        .enumerate()
+    {
+        if round == 1 {
+            let off = tensor_off(&plan, "a");
+            for (i, v) in [10.0f32, 20.0, 30.0, 40.0].iter().enumerate() {
+                // SAFETY: lát của `a` nằm trọn trong arena; không kernel nào đang chạy.
+                unsafe { (base.add(off + 4 * i) as *mut f32).write_unaligned(*v) };
+            }
+        }
+        let mut record = |op: u32, name: &str| seen.push((op, name.to_string()));
+        let opts = StepRunOptions {
+            pool: None,
+            thread_pool: None,
+            on_op_done: Some(&mut record),
+        };
+        // SAFETY: như `run_new`; ws null với 0 byte để runner tự cấp scratch.
+        unsafe { step.run(&[], std::ptr::null_mut(), 0, opts) }.expect("lượt chạy phải Ok");
+        // SAFETY: lượt chạy đã trả về, không ai ghi arena trong lúc đọc.
+        let view = unsafe { std::slice::from_raw_parts(base, plan.s_step_bytes as usize) };
+        check_wants(&plan, view, &[want_f32("out", out, 0.0)], "prepared");
+    }
+    assert_eq!(seen.len(), 6, "mỗi lượt ba callback: {seen:?}");
+    assert_eq!(seen[..3], seen[3..], "hai lượt cùng dãy callback");
 }
 
 fn main() {
@@ -1848,7 +1892,11 @@ fn main() {
         std::process::exit(2);
     }
 
-    let cases: [(&str, fn()); 5] = [
+    let cases: [(&str, fn()); 6] = [
+        (
+            "prepared_step_runs_again_on_new_data",
+            prepared_step_runs_again_on_new_data,
+        ),
         (
             "run_step_all_op_kinds_match_hand_values",
             run_step_all_op_kinds_match_hand_values,

@@ -6,6 +6,10 @@
  * Không cấp phát động, không VLA, không biến toàn cục hay static ghi được.
  * Chỉ gọi libm: sqrtf (f32, bf16, f16), sqrt (f64).
  */
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "rmsnorm_bwd.h"
 
 #include <float.h>
@@ -253,6 +257,94 @@ static double rb_c_term(int32_t dtype, const void *go, const void *x, const void
  * Vòng khối dùng điều kiện n - j >= 8 (0 <= j <= n nên không tràn int64). n >= 1 vì hàm
  * chỉ được gọi khi có hàng và D > 0. Làn cộng là mảng cỡ cố định trên stack (không VLA,
  * không đụng workspace). */
+#if defined(__SSE2__)
+/* rb_row_f32 cho f32 liền khối: cùng phép, cùng kiểu, cùng 8 làn cộng dồn
+ * (làn l nhận phần tử j + l) nên trùng bit; các vòng từng phần tử chia làn 4. */
+static void rb_row_f32_sse(float *restrict gx, const float *restrict go, const float *restrict x,
+                           const float *restrict w, float *restrict acc, int64_t n, float eps) {
+    __m128d a0 = _mm_setzero_pd(), a1 = _mm_setzero_pd();
+    __m128d a2 = _mm_setzero_pd(), a3 = _mm_setzero_pd();
+    double lanes[8];
+    double s, md, c, mc;
+    float m, t, r, mean_c;
+    int64_t j;
+
+    for (j = 0; n - j >= 8; j += 8) {
+        const __m128 lo = _mm_loadu_ps(x + j), hi = _mm_loadu_ps(x + j + 4);
+        const __m128d d0 = _mm_cvtps_pd(lo), d1 = _mm_cvtps_pd(_mm_movehl_ps(lo, lo));
+        const __m128d d2 = _mm_cvtps_pd(hi), d3 = _mm_cvtps_pd(_mm_movehl_ps(hi, hi));
+        a0 = _mm_add_pd(a0, _mm_mul_pd(d0, d0));
+        a1 = _mm_add_pd(a1, _mm_mul_pd(d1, d1));
+        a2 = _mm_add_pd(a2, _mm_mul_pd(d2, d2));
+        a3 = _mm_add_pd(a3, _mm_mul_pd(d3, d3));
+    }
+    _mm_storeu_pd(lanes, a0);
+    _mm_storeu_pd(lanes + 2, a1);
+    _mm_storeu_pd(lanes + 4, a2);
+    _mm_storeu_pd(lanes + 6, a3);
+    s = rb_fold8(lanes);
+    for (; j < n; ++j) {
+        double e = (double)x[j];
+        s = s + e * e;
+    }
+    md = s / (double)n;
+    m = (float)md;
+    t = sqrtf(m + eps);
+    r = 1.0f / t;
+
+    a0 = a1 = a2 = a3 = _mm_setzero_pd();
+    for (j = 0; n - j >= 8; j += 8) {
+        const __m128 vr = _mm_set1_ps(r);
+        __m128d sum[4] = {a0, a1, a2, a3};
+        int h;
+        for (h = 0; h < 2; ++h) {
+            const __m128 xn = _mm_mul_ps(_mm_loadu_ps(x + j + 4 * h), vr);
+            const __m128 g = _mm_loadu_ps(go + j + 4 * h);
+            const __m128 wv = _mm_loadu_ps(w + j + 4 * h);
+            const __m128d gw_lo = _mm_mul_pd(_mm_cvtps_pd(g), _mm_cvtps_pd(wv));
+            const __m128d gw_hi = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(g, g)),
+                                             _mm_cvtps_pd(_mm_movehl_ps(wv, wv)));
+            sum[2 * h] = _mm_add_pd(sum[2 * h], _mm_mul_pd(gw_lo, _mm_cvtps_pd(xn)));
+            sum[2 * h + 1] =
+                _mm_add_pd(sum[2 * h + 1], _mm_mul_pd(gw_hi, _mm_cvtps_pd(_mm_movehl_ps(xn, xn))));
+        }
+        a0 = sum[0];
+        a1 = sum[1];
+        a2 = sum[2];
+        a3 = sum[3];
+    }
+    _mm_storeu_pd(lanes, a0);
+    _mm_storeu_pd(lanes + 2, a1);
+    _mm_storeu_pd(lanes + 4, a2);
+    _mm_storeu_pd(lanes + 6, a3);
+    c = rb_fold8(lanes);
+    for (; j < n; ++j) {
+        float xn = x[j] * r;
+        double gw = (double)go[j] * (double)w[j];
+        c = c + gw * (double)xn;
+    }
+    mc = c / (double)n;
+    mean_c = (float)mc;
+
+    for (j = 0; n - j >= 4; j += 4) {
+        const __m128 vr = _mm_set1_ps(r);
+        const __m128 xn = _mm_mul_ps(_mm_loadu_ps(x + j), vr);
+        const __m128 g = _mm_loadu_ps(go + j);
+        const __m128 gw = _mm_mul_ps(g, _mm_loadu_ps(w + j));
+        const __m128 inner = _mm_sub_ps(gw, _mm_mul_ps(xn, _mm_set1_ps(mean_c)));
+        _mm_storeu_ps(gx + j, _mm_mul_ps(vr, inner));
+        _mm_storeu_ps(acc + j, _mm_add_ps(_mm_loadu_ps(acc + j), _mm_mul_ps(g, xn)));
+    }
+    for (; j < n; ++j) {
+        float xn = x[j] * r;
+        float gw = go[j] * w[j];
+        float inner = gw - xn * mean_c;
+        gx[j] = r * inner;
+        acc[j] = acc[j] + go[j] * xn;
+    }
+}
+#endif
+
 static void rb_row_f32(int32_t dtype, void *gx, const void *go, const void *x, const void *w,
                        float *acc, const rb_iter *it, float eps) {
     int64_t n = it->n;
@@ -263,6 +355,13 @@ static void rb_row_f32(int32_t dtype, void *gx, const void *go, const void *x, c
     double s, md, c, mc;
     float m, a, t, r, mean_c;
 
+#if defined(__SSE2__)
+    if (dtype == MLL_F32 && it->isx == 1 && it->isg == 1 && it->isw == 1 && it->iso == 1) {
+        rb_row_f32_sse((float *)gx, (const float *)go, (const float *)x, (const float *)w, acc, n,
+                       eps);
+        return;
+    }
+#endif
     /* m = (float)(acc8((double)x_j * (double)x_j) / (double)n). */
     for (l = 0; l < 8; ++l) sa[l] = 0.0;
     for (j = 0; n - j >= 8; j += 8) {

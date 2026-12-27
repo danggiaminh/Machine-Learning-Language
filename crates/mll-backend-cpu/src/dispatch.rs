@@ -867,7 +867,7 @@ pub unsafe fn dispatch_matmul_fast_checked(
 fn autocast_dest_for_call(
     plan: &mll_core::plan::StepPlan,
     call: &mll_core::plan::EffectiveMatmul,
-    planned_by_name: &HashMap<&str, &mll_core::plan::PlannedTensor>,
+    planned_by_name: &NameMap<'_, &mll_core::plan::PlannedTensor>,
 ) -> Option<DType> {
     let dest = plan
         .autocast_dtype
@@ -3304,9 +3304,8 @@ pub unsafe fn dispatch_dense_attention_backward_checked(
     }
 }
 
-/// Workspace của backward dense attention theo lane. Hai lane trả cùng
-/// need ở mọi mô tả (đường nhanh dùng đúng bố cục f32 của ref và giao mọi
-/// trường hợp khác cho ref), nhưng vẫn hỏi đúng hàm của lane được chọn.
+/// Workspace của backward dense attention theo lane. Lane fast xin thêm vài
+/// hàng đệm so với ref (f32) để gom hàng; với ít hơn nó vẫn chạy đúng.
 /// # Safety
 /// Mọi descriptor trỏ struct hợp lệ suốt lời gọi; hàm chỉ đọc descriptor.
 #[allow(clippy::too_many_arguments)]
@@ -3866,14 +3865,58 @@ pub struct TensorBinding {
     pub stride: Vec<i64>,
 }
 
+/// Băm tên tensor cho các bảng tra của runner. Bảng dựng từ tên trong chương
+/// trình của chính người chạy nên không cần chống va chạm cố ý; SipHash mặc định
+/// tốn hơn chính phép toán trên tensor nhỏ.
+#[derive(Default)]
+struct NameHasher(u64);
+
+impl NameHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for NameHasher {
+    /// Tên được gom từng từ 8 byte; phần lẻ ghép từng byte nên không lời gọi nào phải
+    /// chép một độ dài biến thiên (mỗi tra tên là một lần băm, trên đường nóng).
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while let Some((word, tail)) = rest.split_first_chunk::<8>() {
+            self.mix(u64::from_le_bytes(*word));
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            let word = rest
+                .iter()
+                .rev()
+                .fold(0u64, |word, &byte| (word << 8) | u64::from(byte));
+            self.mix(word);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, byte: u8) {
+        self.mix(u64::from(byte));
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type NameMap<'a, V> = HashMap<&'a str, V, std::hash::BuildHasherDefault<NameHasher>>;
+
 /// Map tra tensor của plan theo tên, bản ghi đầu tiên thắng. `run_step`, sàn scratch
 /// tự cấp và chuỗi backward cùng dùng hàm này (và hàm cho binding bên dưới) để tên
 /// trùng được giải như nhau: sàn đo theo descriptor khác descriptor runner chạy thì
 /// scratch cấp thiếu.
 fn planned_by_name_first_wins(
     plan: &mll_core::plan::StepPlan,
-) -> HashMap<&str, &mll_core::plan::PlannedTensor> {
-    let mut map = HashMap::with_capacity(plan.tensors.len());
+) -> NameMap<'_, &mll_core::plan::PlannedTensor> {
+    let mut map = NameMap::with_capacity_and_hasher(plan.tensors.len(), Default::default());
     for tensor in &plan.tensors {
         map.entry(tensor.name.as_str()).or_insert(tensor);
     }
@@ -3881,8 +3924,8 @@ fn planned_by_name_first_wins(
 }
 
 /// Như [`planned_by_name_first_wins`], cho binding của caller.
-fn binding_by_name_first_wins(bindings: &[TensorBinding]) -> HashMap<&str, &TensorBinding> {
-    let mut map = HashMap::with_capacity(bindings.len());
+fn binding_by_name_first_wins(bindings: &[TensorBinding]) -> NameMap<'_, &TensorBinding> {
+    let mut map = NameMap::with_capacity_and_hasher(bindings.len(), Default::default());
     for binding in bindings {
         map.entry(binding.name.as_str()).or_insert(binding);
     }
@@ -3906,8 +3949,8 @@ fn binding_by_name_first_wins(bindings: &[TensorBinding]) -> HashMap<&str, &Tens
 ///   `arena_bytes` là `plan.s_step_bytes`.
 #[allow(clippy::too_many_arguments)]
 fn desc_for(
-    planned_by_name: &HashMap<&str, &mll_core::plan::PlannedTensor>,
-    binding_by_name: &HashMap<&str, &TensorBinding>,
+    planned_by_name: &NameMap<'_, &mll_core::plan::PlannedTensor>,
+    binding_by_name: &NameMap<'_, &TensorBinding>,
     step_base: *mut c_void,
     arena_bytes: u64,
     name: &str,
@@ -4364,8 +4407,8 @@ fn backward_prepare_check_inputs(
 unsafe fn backward_prepare_fwd_descs(
     plan: &mll_core::plan::StepPlan,
     forward_names: &[String],
-    planned_by_name: &HashMap<&str, &mll_core::plan::PlannedTensor>,
-    binding_by_name: &HashMap<&str, &TensorBinding>,
+    planned_by_name: &NameMap<'_, &mll_core::plan::PlannedTensor>,
+    binding_by_name: &NameMap<'_, &TensorBinding>,
     step_base: *mut c_void,
 ) -> Result<Vec<MllTensor>, DispatchError> {
     let bad = |detail: String| DispatchError::DescriptorInsideArena { detail };
@@ -4396,7 +4439,7 @@ unsafe fn backward_prepare_fwd_descs(
 /// [`backward_chain_prepare`].
 fn backward_prepare_check_grad_bindings(
     forward_names: &[String],
-    binding_by_name: &HashMap<&str, &TensorBinding>,
+    binding_by_name: &NameMap<'_, &TensorBinding>,
     grad_bindings: &[TensorBinding],
 ) -> Result<(), DispatchError> {
     let bad = |detail: String| DispatchError::DescriptorInsideArena { detail };
@@ -5735,8 +5778,8 @@ pub unsafe fn run_backward_chain(
     ws_bytes: usize,
 ) -> Result<(), DispatchError> {
     // SAFETY: điều kiện của caller ở tài liệu hàm; tiền kiểm không ghi byte nào.
-    let prep = unsafe {
-        backward_chain_prepare(
+    let chain = unsafe {
+        BackwardChain::new(
             plan,
             graph,
             backward,
@@ -5746,82 +5789,152 @@ pub unsafe fn run_backward_chain(
             step_base,
             grad_base,
             seed_id,
-            Some(seed_value),
+            seed_value,
         )?
     };
-    let total_needed = prep.total_needed;
-    if total_needed > 0
-        && (ws.is_null()
-            || ws_bytes < total_needed
-            || !(ws as usize).is_multiple_of(crate::ffi::MLL_WS_ALIGN))
-    {
-        return Err(DispatchError::WorkspaceTooSmall {
-            needed: total_needed,
-            provided: ws_bytes,
-        });
-    }
-    // Cổng BLAS chỉ khi kernel backward thực dùng cblas (xem tài liệu hàm);
-    // chạy trước mọi byte ghi vào arena grad.
-    if prep.has_matmul {
-        require_blas_ready()?;
-    }
-    // Zero từng lát raw rồi ghi seed vào phần tử đầu của tensor đích.
-    for (id, &raw) in prep.grad_raw.iter().enumerate() {
-        if raw > 0 {
-            // SAFETY: điều kiện trên `grad_base` ở tài liệu hàm; lát
-            // [offset, offset+raw) nằm trong bump đã tính checked.
-            unsafe {
-                (grad_base as *mut u8)
-                    .add(prep.grad_offsets[id])
-                    .write_bytes(0, raw);
-            }
-        }
-    }
-    let seed_idx = prep.seed_idx;
-    if prep.grad_numel[seed_idx] > 0 {
-        // SAFETY: lát seed vừa zero ở trên, đủ một phần tử theo dtype
-        // đã tiền kiểm; căn 64 của offset bảo đảm căn phần tử.
-        unsafe {
-            let ptr = (grad_base as *mut u8).add(prep.grad_offsets[seed_idx]);
-            match prep.seed_dtype {
-                DType::F64 => *(ptr as *mut f64) = seed_value,
-                DType::F32 => *(ptr as *mut f32) = seed_value as f32,
-                DType::I64 => *(ptr as *mut i64) = seed_value as i64,
-                _ => unreachable!("seed dtype checked above"),
-            }
-        }
-    }
-    // Phần scratch kernel nằm ngay sau vùng tạm cộng dồn.
-    let temp_bytes = prep.temp_bytes;
-    let kernel_ws = if temp_bytes > 0 {
-        // SAFETY: temp_bytes là bội 64 và ws đã tiền kiểm đủ + căn 64
-        // khi total_needed > 0 ở trên.
-        unsafe { (ws as *mut u8).add(temp_bytes) as *mut c_void }
-    } else {
-        ws
-    };
-    let exec = BackwardExec {
-        forbidden: forbidden_ranges,
-        ws: kernel_ws,
-        ws_bytes: ws_bytes.saturating_sub(temp_bytes),
-    };
-    for (si, step) in backward.steps.iter().enumerate() {
-        // SAFETY: điều kiện của hàm này ở tài liệu trên; vùng tạm [ws,
-        // ws+temp_bytes) đã kiểm đủ, scratch kernel nằm sau nó.
-        unsafe {
-            backward_step_call(
-                &prep,
-                si,
-                step,
-                plan.kernel_path,
+    // SAFETY: cùng điều kiện; chuỗi vừa tiền kiểm cho đúng các đối số này.
+    unsafe { chain.run(forbidden_ranges, ws, ws_bytes) }
+}
+
+/// Chuỗi backward đã tiền kiểm cho đúng một plan, một bộ binding và hai arena.
+/// [`BackwardChain::run`] chạy lại nhiều lần (mỗi bước huấn luyện một lần) mà
+/// không dựng lại bảng tra, descriptor, routing hay hỏi workspace.
+pub struct BackwardChain<'a> {
+    prep: BackwardChainPrep,
+    plan: &'a mll_core::plan::StepPlan,
+    backward: &'a BackwardGraph,
+    grad_bindings: &'a [TensorBinding],
+    grad_base: *mut c_void,
+    seed_value: f64,
+}
+
+impl<'a> BackwardChain<'a> {
+    /// Tiền kiểm của [`run_backward_chain`]; không ghi byte nào.
+    /// # Safety
+    /// Như [`run_backward_chain`] với `step_base` và `grad_base`; hai arena giữ
+    /// nguyên địa chỉ suốt đời giá trị trả về.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new(
+        plan: &'a mll_core::plan::StepPlan,
+        graph: &Graph,
+        backward: &'a BackwardGraph,
+        forward_names: &[String],
+        bindings: &[TensorBinding],
+        grad_bindings: &'a [TensorBinding],
+        step_base: *mut c_void,
+        grad_base: *mut c_void,
+        seed_id: TensorId,
+        seed_value: f64,
+    ) -> Result<Self, DispatchError> {
+        // SAFETY: điều kiện của caller ở tài liệu hàm.
+        let prep = unsafe {
+            backward_chain_prepare(
+                plan,
+                graph,
+                backward,
+                forward_names,
+                bindings,
                 grad_bindings,
+                step_base,
                 grad_base,
-                ws,
-                Some(exec),
-            )?;
-        }
+                seed_id,
+                Some(seed_value),
+            )?
+        };
+        Ok(Self {
+            prep,
+            plan,
+            backward,
+            grad_bindings,
+            grad_base,
+            seed_value,
+        })
     }
-    Ok(())
+
+    /// Zero arena grad, ghi seed rồi chạy các bước của chuỗi.
+    /// # Safety
+    /// Như [`run_backward_chain`] với `forbidden_ranges`, `ws` và `ws_bytes`; hai
+    /// arena của [`BackwardChain::new`] còn sống và không bị tác nhân khác ghi.
+    pub unsafe fn run(
+        &self,
+        forbidden_ranges: &[(usize, usize)],
+        ws: *mut c_void,
+        ws_bytes: usize,
+    ) -> Result<(), DispatchError> {
+        let total_needed = self.prep.total_needed;
+        if total_needed > 0
+            && (ws.is_null()
+                || ws_bytes < total_needed
+                || !(ws as usize).is_multiple_of(crate::ffi::MLL_WS_ALIGN))
+        {
+            return Err(DispatchError::WorkspaceTooSmall {
+                needed: total_needed,
+                provided: ws_bytes,
+            });
+        }
+        // Cổng BLAS chỉ khi kernel backward thực dùng cblas (xem tài liệu hàm);
+        // chạy trước mọi byte ghi vào arena grad.
+        if self.prep.has_matmul {
+            require_blas_ready()?;
+        }
+        // Zero từng lát raw rồi ghi seed vào phần tử đầu của tensor đích.
+        for (id, &raw) in self.prep.grad_raw.iter().enumerate() {
+            if raw > 0 {
+                // SAFETY: điều kiện trên `grad_base` ở tài liệu hàm; lát
+                // [offset, offset+raw) nằm trong bump đã tính checked.
+                unsafe {
+                    (self.grad_base as *mut u8)
+                        .add(self.prep.grad_offsets[id])
+                        .write_bytes(0, raw);
+                }
+            }
+        }
+        let seed_idx = self.prep.seed_idx;
+        if self.prep.grad_numel[seed_idx] > 0 {
+            // SAFETY: lát seed vừa zero ở trên, đủ một phần tử theo dtype
+            // đã tiền kiểm; căn 64 của offset bảo đảm căn phần tử.
+            unsafe {
+                let ptr = (self.grad_base as *mut u8).add(self.prep.grad_offsets[seed_idx]);
+                match self.prep.seed_dtype {
+                    DType::F64 => *(ptr as *mut f64) = self.seed_value,
+                    DType::F32 => *(ptr as *mut f32) = self.seed_value as f32,
+                    DType::I64 => *(ptr as *mut i64) = self.seed_value as i64,
+                    _ => unreachable!("seed dtype checked above"),
+                }
+            }
+        }
+        // Phần scratch kernel nằm ngay sau vùng tạm cộng dồn.
+        let temp_bytes = self.prep.temp_bytes;
+        let kernel_ws = if temp_bytes > 0 {
+            // SAFETY: temp_bytes là bội 64 và ws đã tiền kiểm đủ + căn 64
+            // khi total_needed > 0 ở trên.
+            unsafe { (ws as *mut u8).add(temp_bytes) as *mut c_void }
+        } else {
+            ws
+        };
+        let exec = BackwardExec {
+            forbidden: forbidden_ranges,
+            ws: kernel_ws,
+            ws_bytes: ws_bytes.saturating_sub(temp_bytes),
+        };
+        for (si, step) in self.backward.steps.iter().enumerate() {
+            // SAFETY: điều kiện của hàm này ở tài liệu trên; vùng tạm [ws,
+            // ws+temp_bytes) đã kiểm đủ, scratch kernel nằm sau nó.
+            unsafe {
+                backward_step_call(
+                    &self.prep,
+                    si,
+                    step,
+                    self.plan.kernel_path,
+                    self.grad_bindings,
+                    self.grad_base,
+                    ws,
+                    Some(exec),
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `(ptr, len, owned)` mà [`ensure_scratch`] trả về.
@@ -5948,7 +6061,7 @@ fn matmul_need_with_autocast_temp(
 ///   tham số của lời gọi đó.
 unsafe fn scratch_floor_matmul(
     plan: &mll_core::plan::StepPlan,
-    planned_by_name: &HashMap<&str, &mll_core::plan::PlannedTensor>,
+    planned_by_name: &NameMap<'_, &mll_core::plan::PlannedTensor>,
     desc: &dyn Fn(&str) -> Result<MllTensor, DispatchError>,
 ) -> usize {
     let mut floor: usize = 0;
@@ -6267,48 +6380,131 @@ pub unsafe fn run_step(
     ws_bytes: usize,
     opts: StepRunOptions<'_>,
 ) -> Result<(), DispatchError> {
-    let StepRunOptions {
-        pool,
-        thread_pool,
-        on_op_done,
-    } = opts;
-    let has_paged = !plan.paged_attn_ops.is_empty() || !plan.paged_kv_write_ops.is_empty();
-    if has_paged && pool.is_none() {
-        return Err(DispatchError::PagedPoolMissing {
-            paged_attn: plan.paged_attn_ops.len(),
-            paged_kv_write: plan.paged_kv_write_ops.len(),
-        });
+    // SAFETY: điều kiện của hàm này là điều kiện của `new` và `run`.
+    unsafe {
+        PreparedStep::new(plan, bindings, step_base).run(forbidden_ranges, ws, ws_bytes, opts)
     }
-    require_blas_ready()?;
-    // Sàn tự cấp tính theo plan (temp-out autocast + workspace
-    // kernel) thay vì cố định 1 MiB — matmul lớn có autocast cần hơn
-    // 1 MiB (vd out 1024×1024 bf16: temp 2 MiB + workspace kernel).
-    // Sàn gồm cả paged_attention/paged_kv_write mà runner sẽ chạy.
-    // SAFETY: `step_base`/bindings theo `# Safety` của hàm này; hàm tính sàn chỉ dựng
-    // descriptor và gọi `*_workspace` (không đọc data).
-    let scratch_floor = unsafe { scratch_floor_for_plan(plan, bindings, step_base, pool) };
-    let (ws, ws_bytes, owned) = ensure_scratch(ws, ws_bytes, scratch_floor)?;
-    // SAFETY: cùng điều kiện của hàm này; ws (caller cấp hoặc scratch tự
-    // cấp ở trên), pool, thread pool và callback mượn từ opts sống tới hết
-    // lời gọi inner.
-    let runner_result = unsafe {
-        run_step_inner(
+}
+
+/// Bảng tra và descriptor của một plan trên một bộ binding và một arena step.
+/// Dựng một lần rồi [`PreparedStep::run`] nhiều lượt (mỗi bước huấn luyện một
+/// lượt) mà không băm lại tên hay dựng lại descriptor.
+pub struct PreparedStep<'a> {
+    plan: &'a mll_core::plan::StepPlan,
+    bindings: &'a [TensorBinding],
+    step_base: *mut c_void,
+    planned_by_name: NameMap<'a, &'a mll_core::plan::PlannedTensor>,
+    binding_by_name: NameMap<'a, &'a TensorBinding>,
+    /// Descriptor dựng được; tên thiếu ở đây thì [`desc_for`] dựng lại để báo lỗi.
+    descs: NameMap<'a, MllTensor>,
+    copies_by_call: CopiesByCall<'a>,
+    seed_shift: std::cell::Cell<u64>,
+    /// Hàng đợi op đã sắp xếp, chưa lấy op nào; mỗi lượt chạy chép ra dùng.
+    queues: StepOpQueues<'a>,
+}
+
+impl<'a> PreparedStep<'a> {
+    /// Không chạy kernel nào và không báo lỗi: descriptor hỏng được báo ở lượt
+    /// chạy, đúng tại op dùng nó.
+    /// # Safety
+    /// `step_base` như ở [`run_step`], giữ nguyên địa chỉ suốt đời giá trị trả về.
+    pub unsafe fn new(
+        plan: &'a mll_core::plan::StepPlan,
+        bindings: &'a [TensorBinding],
+        step_base: *mut c_void,
+    ) -> Self {
+        // Lookups built once: first occurrence wins.
+        let planned_by_name = planned_by_name_first_wins(plan);
+        let binding_by_name = binding_by_name_first_wins(bindings);
+        let mut descs =
+            NameMap::with_capacity_and_hasher(planned_by_name.len(), Default::default());
+        for &name in planned_by_name.keys() {
+            if let Ok(desc) = desc_for(
+                &planned_by_name,
+                &binding_by_name,
+                step_base,
+                plan.s_step_bytes,
+                name,
+            ) {
+                descs.insert(name, desc);
+            }
+        }
+        Self {
             plan,
             bindings,
             step_base,
-            forbidden_ranges,
+            planned_by_name,
+            binding_by_name,
+            descs,
+            copies_by_call: group_copies_by_call(plan),
+            seed_shift: std::cell::Cell::new(0),
+            queues: StepOpQueues::new(plan),
+        }
+    }
+
+    /// Cộng `shift` (wrapping) vào seed của mọi op `sample` ở các lần chạy sau, để vòng
+    /// sinh token đổi seed mỗi bước mà không sửa plan và không chuẩn bị lại.
+    pub fn set_sample_seed_shift(&self, shift: u64) {
+        self.seed_shift.set(shift);
+    }
+
+    /// Một lượt chạy của [`run_step`].
+    /// # Safety
+    /// Như [`run_step`]; arena của [`PreparedStep::new`] còn sống.
+    pub unsafe fn run(
+        &self,
+        forbidden_ranges: &[(usize, usize)],
+        ws: *mut c_void,
+        ws_bytes: usize,
+        opts: StepRunOptions<'_>,
+    ) -> Result<(), DispatchError> {
+        let StepRunOptions {
             pool,
             thread_pool,
-            ws,
-            ws_bytes,
             on_op_done,
-        )
-    };
-    if let Some((ptr, layout)) = owned {
-        // SAFETY: ptr/layout đúng cặp đã alloc_zeroed ở trên, chưa free.
-        unsafe { std::alloc::dealloc(ptr, layout) };
+        } = opts;
+        let has_paged =
+            !self.plan.paged_attn_ops.is_empty() || !self.plan.paged_kv_write_ops.is_empty();
+        if has_paged && pool.is_none() {
+            return Err(DispatchError::PagedPoolMissing {
+                paged_attn: self.plan.paged_attn_ops.len(),
+                paged_kv_write: self.plan.paged_kv_write_ops.len(),
+            });
+        }
+        require_blas_ready()?;
+        // Sàn tự cấp tính theo plan (temp-out autocast + workspace
+        // kernel) thay vì cố định 1 MiB — matmul lớn có autocast cần hơn
+        // 1 MiB (vd out 1024×1024 bf16: temp 2 MiB + workspace kernel).
+        // Sàn gồm cả paged_attention/paged_kv_write mà runner sẽ chạy.
+        // SAFETY: `step_base`/bindings theo `# Safety` của hàm này; hàm tính sàn chỉ dựng
+        // descriptor và gọi `*_workspace` (không đọc data).
+        // Caller đã cấp scratch thì không cần sàn.
+        let scratch_floor = if ws.is_null() || ws_bytes == 0 {
+            unsafe { scratch_floor_for_plan(self.plan, self.bindings, self.step_base, pool) }
+        } else {
+            0
+        };
+        let (ws, ws_bytes, owned) = ensure_scratch(ws, ws_bytes, scratch_floor)?;
+        // SAFETY: cùng điều kiện của hàm này; ws (caller cấp hoặc scratch tự
+        // cấp ở trên), pool, thread pool và callback mượn từ opts sống tới hết
+        // lời gọi inner.
+        let runner_result = unsafe {
+            run_step_inner(
+                self,
+                forbidden_ranges,
+                pool,
+                thread_pool,
+                ws,
+                ws_bytes,
+                on_op_done,
+            )
+        };
+        if let Some((ptr, layout)) = owned {
+            // SAFETY: ptr/layout đúng cặp đã alloc_zeroed ở trên, chưa free.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+        runner_result
     }
-    runner_result
 }
 
 /// Chuyển descriptor arena phẳng 2-D `[rows, D]` thành 3-D
@@ -6537,9 +6733,18 @@ fn notify_op_done(on_op_done: &mut OnOpDone<'_>, op_index: u32, name: &str) {
 /// theo thứ tự đó.
 struct OpQueue<'a, T> {
     /// `(op_index, op)`.
-    ops: Vec<(u32, &'a T)>,
+    ops: std::rc::Rc<[(u32, &'a T)]>,
     /// Vị trí của op kế tiếp chưa lấy.
     next: usize,
+}
+
+impl<T> Clone for OpQueue<'_, T> {
+    fn clone(&self) -> Self {
+        Self {
+            ops: std::rc::Rc::clone(&self.ops),
+            next: self.next,
+        }
+    }
 }
 
 impl<'a, T> OpQueue<'a, T> {
@@ -6549,7 +6754,10 @@ impl<'a, T> OpQueue<'a, T> {
         // trong plan, đúng ngữ nghĩa đã tài liệu ở run_step_inner.
         let mut ops: Vec<(u32, &'a T)> = ops.iter().map(|op| (op_index(op), op)).collect();
         ops.sort_by_key(|&(index, _)| index);
-        Self { ops, next: 0 }
+        Self {
+            ops: ops.into(),
+            next: 0,
+        }
     }
 
     /// `op_index` của op kế tiếp chưa lấy; `None` khi đã hết.
@@ -6571,6 +6779,7 @@ impl<'a, T> OpQueue<'a, T> {
 
 /// Hàng đợi của mọi danh sách op trong plan; thứ tự trường là thứ tự segment
 /// của [`run_step_inner`].
+#[derive(Clone)]
 struct StepOpQueues<'a> {
     unary: OpQueue<'a, mll_core::plan::EffectiveUnary>,
     binary: OpQueue<'a, mll_core::plan::EffectiveBinary>,
@@ -6676,10 +6885,12 @@ fn group_copies_by_call(plan: &mll_core::plan::StepPlan) -> CopiesByCall<'_> {
 /// Phần không đổi của một lượt [`run_step_inner`], truyền cho hàm của từng
 /// segment; mọi tham chiếu và con trỏ sống suốt lượt chạy.
 struct StepRunCtx<'a> {
+    /// Xem [`PreparedStep::set_sample_seed_shift`].
+    seed_shift: u64,
     plan: &'a mll_core::plan::StepPlan,
     /// Dựng descriptor của tensor theo tên ([`desc_for`] trên `step_base`).
     tensor_desc: &'a dyn Fn(&str) -> Result<MllTensor, DispatchError>,
-    planned_by_name: &'a HashMap<&'a str, &'a mll_core::plan::PlannedTensor>,
+    planned_by_name: &'a NameMap<'a, &'a mll_core::plan::PlannedTensor>,
     copies_by_call: &'a CopiesByCall<'a>,
     forbidden_ranges: &'a [(usize, usize)],
     pool: Option<&'a PoolMemory>,
@@ -7464,7 +7675,7 @@ unsafe fn run_sample_segment(
                 &logits_desc,
                 sample.temperature,
                 sample.top_k,
-                sample.seed,
+                sample.seed.wrapping_add(ctx.seed_shift),
                 ctx.forbidden_ranges,
                 ctx.ws,
                 ctx.ws_bytes,
@@ -7843,9 +8054,7 @@ unsafe fn run_matmul_segment(
 /// - Như [`run_step`], với `ws`/`ws_bytes` là workspace đã chốt.
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_step_inner(
-    plan: &mll_core::plan::StepPlan,
-    bindings: &[TensorBinding],
-    step_base: *mut c_void,
+    step: &PreparedStep<'_>,
     forbidden_ranges: &[(usize, usize)],
     pool: Option<&PoolMemory>,
     thread_pool: Option<&crate::thread_pool::ThreadPool>,
@@ -7858,31 +8067,31 @@ unsafe fn run_step_inner(
     // đã trả PagedPoolMissing trước khi tới đây). Trả lỗi typed thay vì
     // panic/unwrap khi dựng descriptor kv_cache ở segment 9i/9j; kiểm
     // ngay đầu inner nên không op nào chạy trước khi phát hiện.
-    if (!plan.paged_attn_ops.is_empty() || !plan.paged_kv_write_ops.is_empty()) && pool.is_none() {
+    if (!step.plan.paged_attn_ops.is_empty() || !step.plan.paged_kv_write_ops.is_empty())
+        && pool.is_none()
+    {
         return Err(DispatchError::DescriptorInsideArena {
             detail: "paged ops present but no PoolMemory supplied to the step runner".to_string(),
         });
     }
-    let mut queues = StepOpQueues::new(plan);
-    let copies_by_call = group_copies_by_call(plan);
-    // Lookups built once per run: first occurrence wins.
-    let planned_by_name = planned_by_name_first_wins(plan);
-    let binding_by_name = binding_by_name_first_wins(bindings);
-    let arena_bytes = plan.s_step_bytes;
-    let tensor_desc = |name: &str| {
-        desc_for(
-            &planned_by_name,
-            &binding_by_name,
-            step_base,
-            arena_bytes,
+    let plan = step.plan;
+    let mut queues = step.queues.clone();
+    let tensor_desc = |name: &str| match step.descs.get(name) {
+        Some(desc) => Ok(*desc),
+        None => desc_for(
+            &step.planned_by_name,
+            &step.binding_by_name,
+            step.step_base,
+            plan.s_step_bytes,
             name,
-        )
+        ),
     };
     let ctx = StepRunCtx {
+        seed_shift: step.seed_shift.get(),
         plan,
         tensor_desc: &tensor_desc,
-        planned_by_name: &planned_by_name,
-        copies_by_call: &copies_by_call,
+        planned_by_name: &step.planned_by_name,
+        copies_by_call: &step.copies_by_call,
         forbidden_ranges,
         pool,
         thread_pool,
@@ -8175,8 +8384,8 @@ mod tests {
             last: 1,
             placement_index: 0,
         };
-        let planned_by_name = HashMap::from([("x", &planned)]);
-        let binding_by_name = HashMap::from([("x", binding)]);
+        let planned_by_name = NameMap::from_iter([("x", &planned)]);
+        let binding_by_name = NameMap::from_iter([("x", binding)]);
         desc_for(
             &planned_by_name,
             &binding_by_name,

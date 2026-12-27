@@ -4,6 +4,7 @@
  * Không cấp phát động, không VLA, không biến toàn cục hay static ghi được .
  * Chỉ gọi libm: exp/expf.
  */
+#include "common/mll_expf.h"
 #include "silu_bwd.h"
 
 #include <float.h>
@@ -174,10 +175,28 @@ static inline __attribute__((always_inline)) int sb2_flat_loop_f32(int32_t op,
                                                                    const float *restrict gd,
                                                                    const float *restrict xd,
                                                                    int64_t n) {
-    int64_t i;
+    int64_t i = 0;
     int32_t bad = 0;
 
-    for (i = 0; i < n; ++i) {
+#if defined(__SSE2__)
+    if (op == SB2_SILU) {
+        /* sb2_grad_f32 cho bốn phần tử một lượt, cùng phép và cùng thứ tự. */
+        const __m128 one = _mm_set1_ps(1.0f);
+        const __m128 sign = _mm_set1_ps(-0.0f);
+        __m128 nans = _mm_setzero_ps();
+        for (; i + 4 <= n; i += 4) {
+            const __m128 xv = _mm_loadu_ps(xd + i);
+            const __m128 t = mll_expf4(_mm_xor_ps(xv, sign));
+            const __m128 sigma = _mm_div_ps(one, _mm_add_ps(one, t));
+            const __m128 inner = _mm_add_ps(one, _mm_mul_ps(xv, _mm_sub_ps(one, sigma)));
+            const __m128 dx = _mm_mul_ps(_mm_loadu_ps(gd + i), _mm_mul_ps(sigma, inner));
+            _mm_storeu_ps(od + i, dx);
+            nans = _mm_or_ps(nans, _mm_cmpunord_ps(dx, dx));
+        }
+        bad = _mm_movemask_ps(nans) != 0;
+    }
+#endif
+    for (; i < n; ++i) {
         float dx = sb2_grad_f32(op, gd[i], xd[i]);
         od[i] = dx;
         bad |= (int32_t)(dx != dx);
