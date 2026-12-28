@@ -732,3 +732,226 @@ fn eos_sample_snapshot_uses_step_seed_and_matches_repeat_reference() {
         "eos={eos}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Thân mang trạng thái (`h = h + x`, đọc h trước khi ghi nên đường stateful) có
+// `stop when`: định dạng snapshot được hoãn tới bước dừng. Chỉ bước dừng được in;
+// stdout bỏ dòng tokens phải trùng chương trình repeat đúng số bước, không có stop when.
+// ---------------------------------------------------------------------------
+
+/// Số bước tối đa của chương trình mang trạng thái.
+const CARRY_STEPS: u32 = 12;
+
+/// Trọng số của thân mang trạng thái: wte f32[8, 3], w_out f32[3, 8], a f32[1, 3].
+fn carry_weights() -> Vec<CheckpointTensor> {
+    // Mỗi token một hướng trong R^3, logits = h·dir[t]. wte[v] = -dir[v]: cộng embedding
+    // làm logits của token vừa chọn giảm, nên dãy token không đứng yên ở một giá trị.
+    const DIRS: [[f32; 3]; 8] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 2.0, 1.0],
+    ];
+    let wte: Vec<f32> = (0..24).map(|i| -DIRS[i / 3][i % 3]).collect();
+    let w_out: Vec<f32> = (0..24).map(|i| DIRS[i % 8][i / 8]).collect();
+    vec![
+        f32_tensor("wte", &[8, 3], &wte),
+        f32_tensor("w_out", &[3, 8], &w_out),
+        f32_tensor("a", &[1, 3], &[0.5, -1.0, 2.0]),
+    ]
+}
+
+/// Thân mang trạng thái: `h` cộng dồn embedding qua các bước, logits đọc `h`. `topk` thêm
+/// `(v, ix) = topk(logits, 2)` (hai dòng snapshot mỗi op); `eos` thêm `stop when` cuối thân.
+fn carry_body(topk: bool, eos: Option<u32>) -> String {
+    let mut body = String::from(
+        "            x = embedding(s.last, wte)\n            h = h + x\n            logits = h @ w_out\n",
+    );
+    if topk {
+        body.push_str("            (v, ix) = topk(logits, 2)\n");
+    }
+    body.push_str("            next = argmax(logits)\n            tokens.append(keep next)\n");
+    if let Some(eos) = eos {
+        body.push_str(&format!("            stop when next == {eos}\n"));
+    }
+    body
+}
+
+/// Chương trình mang trạng thái: `h = a + a` trước sequence, thân lặp `repeat` lần, và
+/// `after` (rỗng hoặc một câu thụt 4 cột) đứng sau khối sequence.
+fn carry_src(repeat: u32, body: &str, after: &str) -> String {
+    format!(
+        "infer M {{\n    can_fail: true\n    input prompt: i64[seq <= 512]\n    output tokens: i64[gen <= 64]\n    wte: f32[8, 3]\n    w_out: f32[3, 8]\n    a: f32[1, 3]\n    load_checkpoint(\"carry.ckpt\", wte, w_out, a)\n    h = a + a\n    sequence s from prompt {{\n        repeat {repeat} times {{\n{body}        }}\n    }}\n{after}}}\n"
+    )
+}
+
+/// Như `run_decode`, thêm các cờ `flags` của `mll run` trước `--input`.
+fn run_decode_flags(
+    dir: &CaseDir,
+    name: &str,
+    source: &str,
+    prompt: &[i64],
+    flags: &[&str],
+) -> Outcome {
+    let tok = write_prompt(dir, prompt);
+    let input = input_flag("prompt", &tok);
+    let mut args: Vec<&str> = flags.to_vec();
+    args.extend(["--input", input.as_str()]);
+    run_in(dir, name, source, &args, &[])
+}
+
+/// Một biến thể của ca mang trạng thái.
+struct CarryCase {
+    /// Thân có `(v, ix) = topk(logits, 2)`.
+    topk: bool,
+    /// Câu đứng sau khối sequence (rỗng nếu không có).
+    after: &'static str,
+    /// Cờ thêm cho `mll run`.
+    flags: &'static [&'static str],
+}
+
+/// Các dòng của `stdout` bắt đầu bằng `head`.
+fn lines_with<'a>(stdout: &'a str, head: &str) -> Vec<&'a str> {
+    stdout
+        .lines()
+        .filter(|line| line.starts_with(head))
+        .collect()
+}
+
+/// Với mỗi token lần đầu xuất hiện trong dãy không dừng, dừng ở token đó phải: in đúng
+/// tiền tố tokens, chỉ một dòng snapshot của bước dừng, và phần còn lại trùng chương
+/// trình repeat đúng số bước đã chạy, không có stop when.
+fn check_carry_stop(tag: &str, case: CarryCase) {
+    let dir = CaseDir::new(tag);
+    write_ckpt(&dir, "carry.ckpt", &carry_weights());
+    let full_src = carry_src(CARRY_STEPS, &carry_body(case.topk, None), case.after);
+    let (code, stdout, stderr) = run_decode_flags(&dir, "full.mll", &full_src, &[0, 2], case.flags);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    let full = bracket_ints(&stdout, "tokens: [");
+    assert_eq!(full.len(), CARRY_STEPS as usize, "{stdout:?}");
+    let firsts: Vec<usize> = (0..full.len())
+        .filter(|&j| !full[..j].contains(&full[j]))
+        .collect();
+    assert!(firsts.len() >= 3, "dãy token quá phẳng để kiểm: {full:?}");
+    for j in firsts {
+        let eos = full[j];
+        let stop_src = carry_src(
+            CARRY_STEPS,
+            &carry_body(case.topk, Some(eos as u32)),
+            case.after,
+        );
+        let (code, stdout, stderr) =
+            run_decode_flags(&dir, "stop.mll", &stop_src, &[0, 2], case.flags);
+        assert_eq!(code, 0, "eos={eos} stdout={stdout:?} stderr={stderr:?}");
+        assert_eq!(
+            bracket_ints(&stdout, "tokens: ["),
+            full[..=j].to_vec(),
+            "eos={eos}"
+        );
+        // Chỉ bước dừng được in: đúng một dòng argmax và một dòng h.
+        for head in ["next = argmax(logits)", "h = h + x"] {
+            assert_eq!(
+                lines_with(&stdout, head).len(),
+                1,
+                "eos={eos}, {head}: {stdout:?}"
+            );
+        }
+        if case.topk {
+            for head in ["v = topk(logits, 2)", "ix = topk(logits, 2)"] {
+                assert_eq!(
+                    lines_with(&stdout, head).len(),
+                    1,
+                    "eos={eos}, {head}: {stdout:?}"
+                );
+            }
+        }
+        if case.flags.is_empty() {
+            assert_eq!(
+                snapshot_ints(&stdout, "next = argmax(logits)"),
+                vec![eos],
+                "eos={eos}: {stdout:?}"
+            );
+        } else {
+            // `--no-tensors` thay giá trị bằng `...` ngay cả khi định dạng bị hoãn.
+            assert_eq!(
+                lines_with(&stdout, "h = h + x: [...]").len(),
+                1,
+                "eos={eos}: {stdout:?}"
+            );
+        }
+        // Đối chứng: repeat đúng số bước đã chạy, không có stop when, cùng cờ.
+        let reference = carry_src((j + 1) as u32, &carry_body(case.topk, None), case.after);
+        let (rcode, rstdout, rstderr) =
+            run_decode_flags(&dir, "ref.mll", &reference, &[0, 2], case.flags);
+        assert_eq!(rcode, 0, "eos={eos} stdout={rstdout:?} stderr={rstderr:?}");
+        assert_eq!(
+            without_tokens(&stdout),
+            without_tokens(&rstdout),
+            "eos={eos}\nstop={stdout:?}\nref={rstdout:?}"
+        );
+        if !case.after.is_empty() {
+            // Câu sau sequence chạy một lần, nên nằm sau dòng snapshot của bước dừng.
+            let argmax_at = stdout
+                .lines()
+                .position(|line| line.starts_with("next = argmax(logits)"))
+                .expect("có dòng argmax");
+            let after_at = stdout
+                .lines()
+                .position(|line| line.starts_with("z = "))
+                .unwrap_or_else(|| panic!("thiếu dòng z: {stdout:?}"));
+            assert!(after_at > argmax_at, "eos={eos}: {stdout:?}");
+        }
+    }
+}
+
+#[test]
+fn stateful_eos_stop_prints_only_the_stop_step_and_matches_repeat() {
+    check_carry_stop(
+        "carry_base",
+        CarryCase {
+            topk: false,
+            after: "",
+            flags: &[],
+        },
+    );
+}
+
+#[test]
+fn stateful_eos_stop_with_topk_in_body_prints_both_lines_of_the_stop_step() {
+    check_carry_stop(
+        "carry_topk",
+        CarryCase {
+            topk: true,
+            after: "",
+            flags: &[],
+        },
+    );
+}
+
+#[test]
+fn stateful_eos_stop_with_no_tensors_matches_repeat() {
+    check_carry_stop(
+        "carry_notensors",
+        CarryCase {
+            topk: true,
+            after: "",
+            flags: &["--no-tensors"],
+        },
+    );
+}
+
+#[test]
+fn stateful_eos_stop_keeps_statement_after_sequence_in_order() {
+    check_carry_stop(
+        "carry_after",
+        CarryCase {
+            topk: false,
+            after: "    z = a + a\n",
+            flags: &[],
+        },
+    );
+}

@@ -2,9 +2,12 @@
  * fast/avx2/act.c: mll_silu_avx2 / mll_gelu_avx2. Cùng thứ tự kiểm và mã lỗi
  * (thân kiểm chép nguyên văn). Hàng unit-stride gom 8 phần tử quanh phép tính
  * scalar act_f32 (expf/erff libm) rồi store/narrow vec8: kết quả trùng bit
- * với phép tính scalar libm. f64/strided giữ scalar nguyên văn. Workspace 0.
+ * với phép tính scalar libm. SiLU f32 và GELU (cả bf16/f16) tính theo lô bằng
+ * mll_expf8/mll_erff8, cũng trùng bit; GELU chỉ đi lô khi erff của libm đúng
+ * thuật toán mà mll_erff8 chép. f64/strided giữ scalar nguyên văn. Workspace 0.
  */
 #include "g2/act.h"
+#include "common/mll_erff.h"
 #include "common/mll_expf.h"
 
 #include <float.h>
@@ -34,8 +37,8 @@
 
 #define ACT_SQRT1_2 0.70710678118654752440
 
-/* Phép kích hoạt. */
-enum { ACT_SILU = 1, ACT_GELU = 2 };
+/* Phép kích hoạt. ACT_GELU_VEC: GELU với libm đã được dò là khớp mll_erff8. */
+enum { ACT_SILU = 1, ACT_GELU = 2, ACT_GELU_VEC = 3 };
 
 /* Kế hoạch duyệt theo chiều của out; so, sx là stride (phần tử) của out, x. */
 typedef struct act_iter {
@@ -85,6 +88,29 @@ static float act_gelu_f32(float x) {
 
 static float act_f32(int op, float x) {
     return (op == ACT_SILU) ? act_silu_f32(x) : act_gelu_f32(x);
+}
+
+/*
+ * act_f32 cho tám phần tử. GELU theo lô giữ chuỗi phép của act_gelu_f32. Lô có
+ * vô cùng hay NaN đi vô hướng: bit NaN tuỳ thứ tự toán hạng.
+ */
+static __m256 act_f32_8(int op, const float *in) {
+    float tmp[8];
+    int t;
+    if (op == ACT_GELU_VEC) {
+        const __m256 x = _mm256_loadu_ps(in);
+        const __m256 mag = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+        const __m256 finite = _mm256_cmp_ps(mag, _mm256_set1_ps(INFINITY), _CMP_LT_OQ);
+        if (_mm256_movemask_ps(finite) == 0xff) {
+            const __m256 a = _mm256_mul_ps(x, _mm256_set1_ps((float)ACT_SQRT1_2));
+            const __m256 e = mll_erff8(a);
+            const __m256 h = _mm256_mul_ps(x, _mm256_set1_ps(0.5f));
+            const __m256 g = _mm256_add_ps(_mm256_set1_ps(1.0f), e);
+            return _mm256_mul_ps(h, g);
+        }
+    }
+    for (t = 0; t < 8; ++t) tmp[t] = act_f32(op, in[t]);
+    return _mm256_loadu_ps(tmp);
 }
 
 /*
@@ -157,10 +183,7 @@ static void act_row_f32(int op, float *restrict o, const float *x, int64_t n, in
             }
         }
         for (; v + 8 <= n; v += 8) {
-            float tmp[8];
-            int t;
-            for (t = 0; t < 8; ++t) tmp[t] = act_f32(op, x[v + t]);
-            _mm256_storeu_ps(o + v, _mm256_loadu_ps(tmp));
+            _mm256_storeu_ps(o + v, act_f32_8(op, x + v));
         }
         for (; v < n; ++v) o[v] = act_f32(op, x[v]);
         return;
@@ -185,8 +208,8 @@ static void act_row_bf16(int op, uint16_t *restrict o, const uint16_t *x, int64_
         for (; v + 8 <= n; v += 8) {
             float tmp[8];
             int t;
-            for (t = 0; t < 8; ++t) tmp[t] = act_f32(op, mll_bf16_to_f32(x[v + t]));
-            act_narrow8(o + v, _mm256_loadu_ps(tmp), 1);
+            for (t = 0; t < 8; ++t) tmp[t] = mll_bf16_to_f32(x[v + t]);
+            act_narrow8(o + v, act_f32_8(op, tmp), 1);
         }
         for (; v < n; ++v) {
             float xf = mll_bf16_to_f32(x[v]);
@@ -210,8 +233,8 @@ static void act_row_f16(int op, uint16_t *restrict o, const uint16_t *x, int64_t
         for (; v + 8 <= n; v += 8) {
             float tmp[8];
             int t;
-            for (t = 0; t < 8; ++t) tmp[t] = act_f32(op, mll_f16_to_f32(x[v + t]));
-            act_narrow8(o + v, _mm256_loadu_ps(tmp), 0);
+            for (t = 0; t < 8; ++t) tmp[t] = mll_f16_to_f32(x[v + t]);
+            act_narrow8(o + v, act_f32_8(op, tmp), 0);
         }
         for (; v < n; ++v) {
             float xf = mll_f16_to_f32(x[v]);
@@ -257,6 +280,11 @@ static void act_run(int op, int32_t dtype, const act_iter *it, void *od, const v
 
     for (d = 0; d < MLL_MAX_DIMS; ++d) {
         idx[d] = 0;
+    }
+    /* Một lần dò mỗi lời gọi, chỉ khi có hàng đủ dài để đi lô. */
+    if (op == ACT_GELU && dtype != MLL_F64 && it->so[last] == 1 && it->sx[last] == 1 &&
+        it->shape[last] >= 8 && mll_erff8_matches_libm()) {
+        op = ACT_GELU_VEC;
     }
     for (;;) {
         act_row(op, dtype, od, xd, oo, ox, it->shape[last], it->so[last], it->sx[last]);

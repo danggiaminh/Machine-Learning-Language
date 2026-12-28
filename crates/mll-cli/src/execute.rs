@@ -970,6 +970,58 @@ struct Snapshot<'a> {
     /// Số dòng snapshot callback đã ghi trong lần forward gần nhất (cho phép
     /// kiểm đếm dòng ở debug).
     lines: usize,
+    /// Bước chưa chắc được in (thân decode mang trạng thái có `eos`: chỉ biết
+    /// bước dừng sau khi nó chạy xong): callback chỉ chép byte thô,
+    /// [`Snapshot::flush`] định dạng khi giữ bước đó. Định dạng ở mỗi token đắt
+    /// hơn chép rất nhiều.
+    defer: bool,
+    pending: Vec<Pending>,
+    /// Byte thô của các dòng đang hoãn, giữ dung lượng qua các bước.
+    raw: Vec<u8>,
+}
+
+/// Một dòng snapshot đang hoãn định dạng.
+enum Pending {
+    /// `kv_cache = paged_kv_write(...)`: không có phần số để đọc.
+    Cache { op_index: u32 },
+    Value {
+        op_index: u32,
+        /// Dòng `indices` của topk (dòng còn lại là dòng thường của call).
+        indices: bool,
+        /// Vị trí đầu trong [`Snapshot::raw`].
+        at: usize,
+        rows: u64,
+        cols: u64,
+        dtype: DType,
+    },
+}
+
+/// Một dòng giá trị: đầu dòng theo call, phần số giải từ `buf` tại `base`, đuôi.
+/// Callback values của topk in qua write_report_head như mọi op; callback
+/// indices in dòng thứ hai cùng khuôn với k thô. Phần số decode theo
+/// shape/dtype của indices (out shape [R, k], dtype i64 qua nhánh DType::I64
+/// sẵn có). Dòng dựng thẳng vào `report`.
+#[allow(clippy::too_many_arguments)]
+fn write_value_line(
+    report: &mut String,
+    call: &LoweredCall,
+    indices_line: bool,
+    buf: &[u8],
+    base: usize,
+    rows: u64,
+    cols: u64,
+    dtype: DType,
+) {
+    let tail = match call {
+        LoweredCall::Topk { indices, x, k, .. } if indices_line => {
+            use std::fmt::Write as _;
+            let _ = write!(report, "{indices} = topk({x}, {k}): [");
+            "]\n"
+        }
+        _ => call.write_report_head(report),
+    };
+    dump_rows_into(report, buf, base, rows, cols, dtype);
+    report.push_str(tail);
 }
 
 impl Snapshot<'_> {
@@ -977,6 +1029,45 @@ impl Snapshot<'_> {
     fn clear(&mut self) {
         self.text.clear();
         self.lines = 0;
+        self.discard();
+    }
+
+    /// Bỏ các dòng đang hoãn.
+    fn discard(&mut self) {
+        self.pending.clear();
+        self.raw.clear();
+    }
+
+    /// Định dạng các dòng đang hoãn, theo đúng thứ tự callback.
+    fn flush(&mut self) {
+        let calls = &self.prepared.calls_snapshot;
+        for line in self.pending.drain(..) {
+            match line {
+                Pending::Cache { op_index } => {
+                    let tail = calls[op_index as usize].write_report_head(&mut self.text);
+                    self.text.push_str(tail);
+                }
+                Pending::Value {
+                    op_index,
+                    indices,
+                    at,
+                    rows,
+                    cols,
+                    dtype,
+                } => write_value_line(
+                    &mut self.text,
+                    &calls[op_index as usize],
+                    indices,
+                    &self.raw,
+                    at,
+                    rows,
+                    cols,
+                    dtype,
+                ),
+            }
+            self.lines += 1;
+        }
+        self.raw.clear();
     }
 
     /// Độ dài và số dòng hiện tại, để [`Snapshot::rewind`] cắt về đúng chỗ này.
@@ -987,13 +1078,14 @@ impl Snapshot<'_> {
     fn rewind(&mut self, (len, lines): (usize, usize)) {
         self.text.truncate(len);
         self.lines = lines;
+        self.discard();
     }
 
     /// Callback `on_op_done` của runner, chạy giữa hai op; `step` là arena mà
     /// runner đang chạy trên đó.
     fn op_done(&mut self, step: StepArena, op_index: u32, dest_name: &str) {
-        let calls = &self.prepared.calls_snapshot;
-        let report = &mut self.text;
+        let prepared = self.prepared;
+        let calls = &prepared.calls_snapshot;
         // KvWrite ngoại lệ: runner gọi callback MỘT lần
         // cho op_index của paged_kv_write với tên tổng hợp
         // "kv_cache" (không có arena output nên không có tensor
@@ -1016,8 +1108,12 @@ impl Snapshot<'_> {
                 Some(LoweredCall::PagedKvWrite { .. })
             )
         {
-            let tail = calls[op_index as usize].write_report_head(report);
-            report.push_str(tail);
+            if self.defer {
+                self.pending.push(Pending::Cache { op_index });
+                return;
+            }
+            let tail = calls[op_index as usize].write_report_head(&mut self.text);
+            self.text.push_str(tail);
             self.lines += 1;
             return;
         }
@@ -1036,8 +1132,7 @@ impl Snapshot<'_> {
             return;
         };
         let (rows, cols) = (call.out_rows(), call.out_cols());
-        let dest_dtype = self
-            .prepared
+        let dest_dtype = prepared
             .shapes
             .get(dest_name)
             .map(|&(_, _, d, _)| d)
@@ -1054,22 +1149,37 @@ impl Snapshot<'_> {
         // nên không có ghi đồng thời; view chỉ sống trong lời gọi này.
         let arena_view: &[u8] =
             unsafe { std::slice::from_raw_parts(step.base as *const u8, step.len) };
-        // Callback values của topk in qua write_report_head như
-        // mọi op; callback indices in dòng thứ hai cùng
-        // khuôn với k thô. Phần số decode từ arena theo
-        // shape/dtype của indices (out shape [R, k], dtype i64
-        // qua nhánh DType::I64 sẵn có). Dòng dựng thẳng vào
-        // `report`: đầu dòng, phần số, rồi đuôi.
-        let tail = match call {
-            LoweredCall::Topk { indices, x, k, .. } if indices == dest_name => {
-                use std::fmt::Write as _;
-                let _ = write!(report, "{indices} = topk({x}, {k}): [");
-                "]\n"
-            }
-            _ => call.write_report_head(report),
-        };
-        dump_rows_into(report, arena_view, base, rows, cols, dest_dtype);
-        report.push_str(tail);
+        let indices_line =
+            matches!(call, LoweredCall::Topk { indices, .. } if indices == dest_name);
+        if self.defer {
+            // `--no-tensors` in `...` thay giá trị: không cần chép.
+            let len = if crate::HIDE_TENSORS.load(std::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                (rows * cols) as usize * dest_dtype.size_bytes()
+            };
+            let at = self.raw.len();
+            self.raw.extend_from_slice(&arena_view[base..base + len]);
+            self.pending.push(Pending::Value {
+                op_index,
+                indices: indices_line,
+                at,
+                rows,
+                cols,
+                dtype: dest_dtype,
+            });
+            return;
+        }
+        write_value_line(
+            &mut self.text,
+            call,
+            indices_line,
+            arena_view,
+            base,
+            rows,
+            cols,
+            dest_dtype,
+        );
         self.lines += 1;
     }
 }
@@ -1230,6 +1340,9 @@ impl<'a> StepRunner<'a> {
                 tensor_offsets: first_offsets(&prepared.plan),
                 text: String::new(),
                 lines: 0,
+                defer: false,
+                pending: Vec::new(),
+                raw: Vec::new(),
             },
             page_owners: PageOwners::of_prepared(prepared),
         }
@@ -1449,6 +1562,9 @@ impl<'a> StepRunner<'a> {
         // Độ dài và số dòng của snapshot ngay trước bước đầu.
         let mut body_mark: Option<(usize, usize)> = None;
         let bindings = self.bindings;
+        // Thân mang trạng thái có eos dựng snapshot ở mọi bước (chạy lại sẽ
+        // cộng dồn) nhưng chỉ giữ bước dừng: hoãn định dạng tới lúc đó.
+        let deferred = decode.stateful && decode.eos.is_some();
         let mut forward = |part: decode::Part,
                            step_plan: &StepPlan,
                            ready: Option<&PreparedStep<'_>>,
@@ -1456,13 +1572,17 @@ impl<'a> StepRunner<'a> {
             if part == decode::Part::Step {
                 let mark = *body_mark.get_or_insert_with(|| self.snapshot.mark());
                 self.snapshot.rewind(mark);
+            } else {
+                // Đoạn chạy một lần nối sau thân: định dạng nốt bước được giữ.
+                self.snapshot.flush();
             }
+            self.snapshot.defer = deferred && part == decode::Part::Step;
             self.run_plan(step_plan, ready, with_snapshot)
         };
         // SAFETY: step.base lấy sau lần truy cập trực tiếp cuối vào
         // arena (vòng fill, nạp checkpoint); trong lời gọi arena chỉ
         // được truy cập qua nó.
-        unsafe {
+        let tokens = unsafe {
             decode::run(
                 decode,
                 &prepared.plan,
@@ -1473,7 +1593,9 @@ impl<'a> StepRunner<'a> {
                 cache_seq,
                 &mut forward,
             )
-        }
+        }?;
+        self.snapshot.flush();
+        Ok(tokens)
     }
 }
 

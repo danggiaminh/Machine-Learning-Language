@@ -2238,19 +2238,33 @@ fn cast_bytes(src: &[u8], shape: &[i64], from: i32, to: i32) -> Vec<u8> {
 
 /// Kernel backward matmul trực tiếp trên bộ đệm đã đúng dtype `code`; trả (grad_a, grad_b).
 fn matmul_kernel_ref(a: &[u8], b: &[u8], g: &[u8], code: i32) -> (Vec<u8>, Vec<u8>) {
+    matmul_kernel_ref_dims(2, 3, 4, a, b, g, code)
+}
+
+/// Như `matmul_kernel_ref` cho [m,k] x [k,n] -> [m,n].
+fn matmul_kernel_ref_dims(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[u8],
+    b: &[u8],
+    g: &[u8],
+    code: i32,
+) -> (Vec<u8>, Vec<u8>) {
     let e = elem_size(code);
+    let (mi, ki, ni) = (m as i64, k as i64, n as i64);
     let mut ws = Buf::new(WS_BYTES, 0);
     let wp = ws.ptr();
     let mut ab = Buf::from_bytes(a);
     let mut bb = Buf::from_bytes(b);
     let mut gout = Buf::from_bytes(g);
-    let mut ga = Buf::new(6 * e, 0);
-    let mut gbg = Buf::new(12 * e, 0);
-    let dga = desc(&mut ga, code, &[2, 3]);
-    let dgb = desc(&mut gbg, code, &[3, 4]);
-    let dg = desc(&mut gout, code, &[2, 4]);
-    let da = desc(&mut ab, code, &[2, 3]);
-    let db = desc(&mut bb, code, &[3, 4]);
+    let mut ga = Buf::new(m * k * e, 0);
+    let mut gbg = Buf::new(k * n * e, 0);
+    let dga = desc(&mut ga, code, &[mi, ki]);
+    let dgb = desc(&mut gbg, code, &[ki, ni]);
+    let dg = desc(&mut gout, code, &[mi, ni]);
+    let da = desc(&mut ab, code, &[mi, ki]);
+    let db = desc(&mut bb, code, &[ki, ni]);
     // SAFETY: mọi bộ đệm sống tới hết hàm và rời nhau (đầu ra không giao đầu vào); ws có WS_BYTES
     // byte căn 64.
     let res =
@@ -2262,13 +2276,27 @@ fn matmul_kernel_ref(a: &[u8], b: &[u8], g: &[u8], code: i32) -> (Vec<u8>, Vec<u
 /// Tham chiếu dựng tay đường autocast: cast a, b, grad_out về dtype `code`, gọi kernel backward
 /// trên bản đã cast, rồi cast grad_a, grad_b về f32.
 fn matmul_autocast_ref(a: &[u8], b: &[u8], g: &[u8], code: i32) -> (Vec<u8>, Vec<u8>) {
-    let a_k = cast_bytes(a, &[2, 3], F32, code);
-    let b_k = cast_bytes(b, &[3, 4], F32, code);
-    let g_k = cast_bytes(g, &[2, 4], F32, code);
-    let (ga_k, gb_k) = matmul_kernel_ref(&a_k, &b_k, &g_k, code);
+    matmul_autocast_ref_dims(2, 3, 4, a, b, g, code)
+}
+
+/// Như `matmul_autocast_ref` cho [m,k] x [k,n] -> [m,n].
+fn matmul_autocast_ref_dims(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[u8],
+    b: &[u8],
+    g: &[u8],
+    code: i32,
+) -> (Vec<u8>, Vec<u8>) {
+    let (mi, ki, ni) = (m as i64, k as i64, n as i64);
+    let a_k = cast_bytes(a, &[mi, ki], F32, code);
+    let b_k = cast_bytes(b, &[ki, ni], F32, code);
+    let g_k = cast_bytes(g, &[mi, ni], F32, code);
+    let (ga_k, gb_k) = matmul_kernel_ref_dims(m, k, n, &a_k, &b_k, &g_k, code);
     (
-        cast_bytes(&ga_k, &[2, 3], code, F32),
-        cast_bytes(&gb_k, &[3, 4], code, F32),
+        cast_bytes(&ga_k, &[mi, ki], code, F32),
+        cast_bytes(&gb_k, &[ki, ni], code, F32),
     )
 }
 
@@ -2276,6 +2304,19 @@ fn matmul_autocast_ref(a: &[u8], b: &[u8], g: &[u8], code: i32) -> (Vec<u8>, Vec
 /// `a_stride0` là stride0 của a (3: hàng-chính; 0: broadcast). `autocast` và `retain` vào cấu
 /// hình planner. Bindings forward mang stride của a; bindings grad luôn contiguous theo shape logic.
 fn matmul_forward_chain(a_stride0: i64, autocast: Option<DType>, retain: bool) -> Chain {
+    matmul_forward_chain_dims((2, 3, 4), a_stride0, &MM_A, &MM_B, autocast, retain)
+}
+
+/// Như `matmul_forward_chain` cho [m,k] x [k,n] -> [m,n] với dữ liệu a, b (f32, row-major).
+fn matmul_forward_chain_dims(
+    (m, k, n): (usize, usize, usize),
+    a_stride0: i64,
+    a_data: &[f32],
+    b_data: &[f32],
+    autocast: Option<DType>,
+    retain: bool,
+) -> Chain {
+    let (mi, ki, ni) = (m as i64, k as i64, n as i64);
     let mut config = PlanConfig::train(1 << 26);
     config.declared_alignment = 64;
     config.backend_alignment = 64;
@@ -2287,16 +2328,16 @@ fn matmul_forward_chain(a_stride0: i64, autocast: Option<DType>, retain: bool) -
         thread_count: 1,
     };
     let tensors = [
-        TensorSpec::new("a", 24, 0, 1),
-        TensorSpec::new("b", 48, 0, 1),
-        TensorSpec::new("out", 32, 1, 1),
+        TensorSpec::new("a", (m * k * 4) as _, 0, 1),
+        TensorSpec::new("b", (k * n * 4) as _, 0, 1),
+        TensorSpec::new("out", (m * n * 4) as _, 1, 1),
     ];
     let call = MatmulCallSpec {
         id: "mm".to_string(),
         op_index: 1,
-        a: opnd!(MatmulOperandSpec, "a", 2, 3, a_stride0, 4),
-        b: opnd!(MatmulOperandSpec, "b", 3, 4, 4, 4),
-        out: opnd!(MatmulOperandSpec, "out", 2, 4, 4, 4),
+        a: opnd!(MatmulOperandSpec, "a", m as u64, k as u64, a_stride0, 4),
+        b: opnd!(MatmulOperandSpec, "b", k as u64, n as u64, ni, 4),
+        out: opnd!(MatmulOperandSpec, "out", m as u64, n as u64, ni, 4),
     };
     let plan = plan_step_calls(
         &input,
@@ -2309,11 +2350,11 @@ fn matmul_forward_chain(a_stride0: i64, autocast: Option<DType>, retain: bool) -
     .expect("plan matmul autocast phải Ok");
     let copy_code = autocast.map_or(F32, |dt| dt.code());
     let specs = [
-        ts("a", F32, &[2, 3], 0, 1),
-        ts("b", F32, &[3, 4], 0, 1),
-        ts("out", F32, &[2, 4], 1, 1),
-        ts("mm:copy:a", copy_code, &[2, 3], 0, 1),
-        ts("mm:copy:b", copy_code, &[3, 4], 0, 1),
+        ts("a", F32, &[mi, ki], 0, 1),
+        ts("b", F32, &[ki, ni], 0, 1),
+        ts("out", F32, &[mi, ni], 1, 1),
+        ts("mm:copy:a", copy_code, &[mi, ki], 0, 1),
+        ts("mm:copy:b", copy_code, &[ki, ni], 0, 1),
     ];
     let (graph, backward, names) =
         build_backward_for_step(&plan, "out").expect("build_backward_for_step matmul phải Ok");
@@ -2324,7 +2365,7 @@ fn matmul_forward_chain(a_stride0: i64, autocast: Option<DType>, retain: bool) -
         names,
         &specs,
         "out",
-        &[("a", f32b(&MM_A)), ("b", f32b(&MM_B))],
+        &[("a", f32b(a_data)), ("b", f32b(b_data))],
     );
     for bind in c.bindings.iter_mut() {
         if bind.name == "a" {
@@ -2457,6 +2498,73 @@ fn case_matmul_autocast_workspace_short() {
     let (ref_a, ref_b) = matmul_autocast_ref(&f32b(&MM_A), &f32b(&MM_B), &f32b(&MM_G), BF16);
     same_bits("ws đủ grad_a", c.grad_bytes("a"), &ref_a);
     same_bits("ws đủ grad_b", c.grad_bytes("b"), &ref_b);
+}
+
+/// Shape (m, k, n) có một chiều bằng 1 để lời gọi con của backward đi đường gemv (nhánh
+/// M == 1 hoặc N == 1 của `mm_gemv_plan`, g1/matmul.c). grad_a = grad_out·bᵀ là lời gọi (m, n, k)
+/// = (M, K, N); grad_b = aᵀ·grad_out là (K, N, M). Vậy (1,3,4): grad_a đi gemv (M == 1), grad_b
+/// đi gemm; (2,3,1): grad_b đi gemv (N == 1), grad_a đi gemm; (2,1,4): cả hai đi gemv (K == 1).
+const GEMV_SHAPES: [(usize, usize, usize); 3] = [(1, 3, 4), (2, 3, 1), (2, 1, 4)];
+
+/// Dữ liệu bội 1/8 trong [-0.75, 0.75]: biểu diễn đúng ở f32, bf16 và f16 (ít hơn 8 bit nghĩa).
+fn gemv_data(len: usize, seed: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| ((i * 7 + seed) % 13) as f32 * 0.125 - 0.75)
+        .collect()
+}
+
+/// Tính tay với grad_out = e₀ (seed 1 ở [0,0]): grad_a[i,kk] = [i == 0]·b[kk,0] và
+/// grad_b[kk,j] = [j == 0]·a[0,kk]. Không có phép cộng nào khác 0 nên mọi kết quả là số của đầu vào.
+fn gemv_seed_grads(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> (Vec<f64>, Vec<f64>) {
+    let mut ga = vec![0.0f64; m * k];
+    for kk in 0..k {
+        ga[kk] = f64::from(b[kk * n]);
+    }
+    let mut gb = vec![0.0f64; k * n];
+    for kk in 0..k {
+        gb[kk * n] = f64::from(a[kk]);
+    }
+    (ga, gb)
+}
+
+/// Một lời gọi matmul có chiều 1 qua planner rồi backward trên arena grad 0xFF (NaN). Nếu kernel
+/// gemv không ghi đủ một phần tử đích thì NaN còn lại làm ca fail; so thêm khớp bit với kernel
+/// gọi trực tiếp trên bộ đệm 0.
+fn gemv_direct_case(shape: (usize, usize, usize), dt: Option<DType>, label: &str) {
+    let (m, k, n) = shape;
+    let a = gemv_data(m * k, 1);
+    let b = gemv_data(k * n, 4);
+    let mut g = vec![0.0f32; m * n];
+    g[0] = 1.0;
+    let mut c = matmul_forward_chain_dims(shape, k as i64, &a, &b, dt, true);
+    let what = format!("gemv {label} {m}x{k}x{n}");
+    c.run_default()
+        .unwrap_or_else(|e| panic!("{what}: backward chain phải Ok, được {e:?}"));
+    let (want_a, want_b) = gemv_seed_grads(m, k, n, &a, &b);
+    exact32(&format!("{what} grad_a"), &c.grad_f32("a"), &want_a);
+    exact32(&format!("{what} grad_b"), &c.grad_f32("b"), &want_b);
+    let (ref_a, ref_b) = match dt {
+        None => matmul_kernel_ref_dims(m, k, n, &f32b(&a), &f32b(&b), &f32b(&g), F32),
+        Some(d) => matmul_autocast_ref_dims(m, k, n, &f32b(&a), &f32b(&b), &f32b(&g), d.code()),
+    };
+    same_bits(&format!("{what} grad_a"), c.grad_bytes("a"), &ref_a);
+    same_bits(&format!("{what} grad_b"), c.grad_bytes("b"), &ref_b);
+}
+
+/// Matmul f32 có chiều 1: backward ghi thẳng grad lên nền NaN qua đường gemv.
+fn case_matmul_gemv_direct_grad() {
+    for shape in GEMV_SHAPES {
+        gemv_direct_case(shape, None, "f32");
+    }
+}
+
+/// Matmul autocast bf16 và f16 có chiều 1: bản copy nửa chính xác do matmul gemv ghi thẳng, rồi
+/// cast về f32 qua backward. Dữ liệu bội 1/8 nên cast không làm tròn.
+fn case_matmul_gemv_autocast_direct_grad() {
+    for shape in GEMV_SHAPES {
+        gemv_direct_case(shape, Some(DType::BF16), "bf16");
+        gemv_direct_case(shape, Some(DType::F16), "f16");
+    }
 }
 
 /// Layout copy: a broadcast (stride0 = 0) không autocast, bản copy đi qua Identity. Grad của a
@@ -2685,7 +2793,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let cases: [(&str, fn()); 44] = [
+    let cases: [(&str, fn()); 46] = [
         ("prepared_chain_runs_again", case_prepared_chain_runs_again),
         ("gelu_direct", case_gelu_direct),
         ("layernorm_direct", case_layernorm_direct),
@@ -2741,6 +2849,11 @@ fn main() {
             case_matmul_autocast_bf16_chain,
         ),
         ("matmul_autocast_f16_chain", case_matmul_autocast_f16_chain),
+        ("matmul_gemv_direct_grad", case_matmul_gemv_direct_grad),
+        (
+            "matmul_gemv_autocast_direct_grad",
+            case_matmul_gemv_autocast_direct_grad,
+        ),
         (
             "matmul_autocast_workspace_short",
             case_matmul_autocast_workspace_short,

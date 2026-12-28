@@ -4334,6 +4334,8 @@ struct BackwardChainPrep {
     /// `routing[step][slot]`: `Some(true)` đóng góp vào vùng tạm rồi cộng,
     /// `Some(false)` ghi thẳng vào grad của đích, `None` slot trống.
     routing: Vec<[Option<bool>; BACKWARD_SLOTS]>,
+    /// Như `grad_zero` của [`BackwardRouting`].
+    grad_zero: Vec<bool>,
     /// Kích thước một ô vùng tạm (tensor cộng dồn lớn nhất, căn 64).
     accum_unit: usize,
     /// Offset ô cast grad_out của matmul autocast, ngay sau các ô đóng góp
@@ -4509,7 +4511,7 @@ fn backward_prepare_seed(
 /// Grad do caller cấp stride sẽ thành đích ghi, nên kiểm đủ luật layout ghi trước byte ghi đầu tiên
 /// của chuỗi: stride không âm, chiều kích thước > 1 không stride 0 hay tự chồng, không tràn,
 /// view nằm trong lát bump, data căn theo phần tử. Lọt cổng này thì kernel chối giữa chuỗi
-/// (ICE-0512) sau khi arena grad đã bị zero và seed. Luật hàng-chính riêng của matmul ở
+/// (ICE-0512) sau khi arena grad đã bị ghi. Luật hàng-chính riêng của matmul ở
 /// [`backward_check_matmul_dest`].
 fn backward_check_grad_view(
     grad: &MllTensor,
@@ -4605,6 +4607,10 @@ unsafe fn backward_prepare_check_grad_views(
 struct BackwardRouting {
     /// Như `routing` của [`BackwardChainPrep`].
     routing: Vec<[Option<bool>; BACKWARD_SLOTS]>,
+    /// Theo tensor id: phải xoá 0 grad trước chuỗi. `false` khi lần chạm đầu
+    /// tiên là một kernel ghi thẳng: mọi kernel backward ghi đủ từng phần tử
+    /// đích và không đọc nội dung cũ.
+    grad_zero: Vec<bool>,
     /// Raw size của tensor cộng dồn lớn nhất.
     max_accum_raw: usize,
     /// Số slot phải cộng dồn lớn nhất trong một bước.
@@ -4626,6 +4632,9 @@ fn backward_prepare_routing(
     // Seed được coi là đã chạm đích của nó.
     let mut touched = vec![false; n];
     touched[seed_idx] = true;
+    let mut grad_zero = vec![true; n];
+    // grad bị một bước đọc làm grad_out trước mọi đóng góp: giữ xoá 0.
+    let mut read_untouched = vec![false; n];
     let mut max_accum_raw: usize = 0;
     let mut max_accum_cells: usize = 0;
     let mut has_matmul = false;
@@ -4651,6 +4660,9 @@ fn backward_prepare_routing(
         // Phòng thủ: verify_backward_order đã kiểm cả 3 slot; giữ để
         // routing không bao giờ đọc slot lệch.
         let mut flags: [Option<bool>; BACKWARD_SLOTS] = [None; BACKWARD_SLOTS];
+        if !touched[step.out as usize] {
+            read_untouched[step.out as usize] = true;
+        }
         for (slot, flag) in flags.iter_mut().enumerate() {
             match (step.contributions[slot], inputs.get(slot)) {
                 (None, None) => {}
@@ -4681,6 +4693,7 @@ fn backward_prepare_routing(
                         max_accum_raw = max_accum_raw.max(grad_raw[target]);
                     } else {
                         *flag = Some(false);
+                        grad_zero[target] = read_untouched[target];
                     }
                     touched[target] = true;
                 }
@@ -4698,6 +4711,7 @@ fn backward_prepare_routing(
     }
     Ok(BackwardRouting {
         routing,
+        grad_zero,
         max_accum_raw,
         max_accum_cells,
         has_matmul,
@@ -4833,6 +4847,7 @@ unsafe fn backward_chain_prepare(
         max_accum_raw,
         max_accum_cells,
         has_matmul,
+        grad_zero,
     } = backward_prepare_routing(backward, n, grad_bindings, &grad_raw, seed_idx)?;
     let (accum_unit, cast_off, temp_bytes) = backward_prepare_temp_layout(
         backward,
@@ -4849,6 +4864,7 @@ unsafe fn backward_chain_prepare(
         seed_idx,
         seed_dtype,
         routing,
+        grad_zero,
         accum_unit,
         cast_off,
         temp_bytes,
@@ -5665,8 +5681,8 @@ pub unsafe fn backward_chain_workspace(
     Ok(prep.total_needed)
 }
 
-/// Chạy chuỗi backward của một đồ thị bước: zero arena grad, ghi seed,
-/// rồi chạy các bước của `backward` theo thứ tự đã sinh.
+/// Chạy chuỗi backward của một đồ thị bước: xoá 0 phần arena grad cần thiết,
+/// ghi seed, rồi chạy các bước của `backward` theo thứ tự đã sinh.
 ///
 /// Ánh xạ `ForwardOp` → wrapper backward (descriptor toán hạng phụ lấy từ
 /// binding forward; toán hạng phụ không có vùng tạm, không nhận grad, vùng
@@ -5714,9 +5730,11 @@ pub unsafe fn backward_chain_workspace(
 /// <tên>"`) ở tiền kiểm, vì không kernel backward nào ghép được hai nhánh
 /// grad số nguyên.
 ///
-/// Seed: toàn bộ arena grad được zero theo từng lát raw của từng tensor
-/// (bump offset theo `tensor_id` tăng dần từ `grad_bindings`, căn 64),
-/// rồi `seed_value` ghi vào **phần tử đầu tiên** của grad của `seed_id`
+/// Seed: mỗi tensor có một lát raw trong arena grad (bump offset theo
+/// `tensor_id` tăng dần từ `grad_bindings`, căn 64). Lát được xoá 0 trừ khi
+/// lần chạm đầu tiên của nó là một kernel ghi thẳng (kernel backward ghi đủ
+/// mọi phần tử và không đọc nội dung cũ), nên khi chuỗi chạy xong nội dung
+/// arena trùng bit với khi xoá toàn bộ. Sau đó `seed_value` ghi vào **phần tử đầu tiên** của grad của `seed_id`
 /// theo dtype của `grad_bindings[seed_id]`: chỉ `f64`, `f32` (qua cổng độ
 /// lớn) và `i64`; dtype khác là [`DispatchError::BackwardUnsupported`].
 ///
@@ -5740,10 +5758,11 @@ pub unsafe fn backward_chain_workspace(
 /// Cổng BLAS ([`require_blas_ready`]) chỉ chạy khi chuỗi có bước `Matmul2D`
 /// (chỉ `mll_matmul_backward` gọi cblas; header g6 của các kernel còn lại,
 /// kể cả `dense_attention_bwd`, chỉ dùng libm), sau tiền kiểm và trước khi
-/// zero arena grad.
+/// ghi arena grad.
 ///
 /// Lỗi giữa chuỗi (kernel trả mã) dừng ngay tại bước đó; grad của các
-/// bước đã chạy trước giữ nguyên (không rollback).
+/// bước đã chạy trước giữ nguyên (không rollback), còn lát chưa được xoá và
+/// chưa được ghi giữ nội dung cũ: caller không đọc arena grad sau lỗi.
 /// # Safety
 /// - `step_base` trỏ vùng hợp lệ chứa ít nhất `plan.s_step_bytes` suốt
 ///   lời gọi; `grad_base` trỏ vùng hợp lệ chứa toàn bộ arena grad theo
@@ -5851,7 +5870,7 @@ impl<'a> BackwardChain<'a> {
         })
     }
 
-    /// Zero arena grad, ghi seed rồi chạy các bước của chuỗi.
+    /// Xoá 0 các lát grad theo `grad_zero`, ghi seed rồi chạy các bước của chuỗi.
     /// # Safety
     /// Như [`run_backward_chain`] với `forbidden_ranges`, `ws` và `ws_bytes`; hai
     /// arena của [`BackwardChain::new`] còn sống và không bị tác nhân khác ghi.
@@ -5877,9 +5896,10 @@ impl<'a> BackwardChain<'a> {
         if self.prep.has_matmul {
             require_blas_ready()?;
         }
-        // Zero từng lát raw rồi ghi seed vào phần tử đầu của tensor đích.
+        // Zero lát raw của slot không kernel nào ghi đè trước (xem `grad_zero`),
+        // rồi ghi seed vào phần tử đầu của tensor đích.
         for (id, &raw) in self.prep.grad_raw.iter().enumerate() {
-            if raw > 0 {
+            if raw > 0 && self.prep.grad_zero[id] {
                 // SAFETY: điều kiện trên `grad_base` ở tài liệu hàm; lát
                 // [offset, offset+raw) nằm trong bump đã tính checked.
                 unsafe {

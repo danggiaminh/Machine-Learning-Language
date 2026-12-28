@@ -13,7 +13,7 @@
 //!
 //! Mỗi bước k (1..=epochs): forward (ghi lại mọi tensor không phải tham số;
 //! input và dữ liệu tok đã nạp một lần, không bị vòng lặp ghi); dòng
-//! `step k: loss = ...`; backward (runner zero arena grad, seed bằng
+//! `step k: loss = ...`; backward (runner xoá 0 slot grad cần thiết, seed bằng
 //! `loss_scale`); khi `loss_scale` khác 1.0, đặt cờ `found_inf` về 0 một lần
 //! rồi unscale grad của mọi tham số với `1.0 / loss_scale` và cùng cờ; cờ bật
 //! thì bỏ bước (tham số, m, v, t giữ nguyên) và in

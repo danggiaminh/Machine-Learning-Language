@@ -22,7 +22,8 @@
 //!
 //! Snapshot của thân là của bước cuối. Thân không mang trạng thái thì bước
 //! dừng sớm được chạy lại một lần để dựng; thân mang trạng thái chạy lại sẽ
-//! cộng dồn, nên khi có eos thì dựng ở mọi bước.
+//! cộng dồn, nên khi có eos thì dựng ở mọi bước (chỉ chép byte thô; định dạng
+//! một lần cho bước được giữ, `execute.rs`).
 //!
 //! Bộ đệm token và ba đoạn plan dựng trước bước đầu; trong vòng không cấp phát
 //! gì ngoài chuỗi snapshot. Cổng output giữ slot arena trong ngân sách, token
