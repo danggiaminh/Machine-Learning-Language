@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  # 03:00 thứ Hai giờ Việt Nam. Runner không chọn được CPU, chạy định kỳ để gặp
+  # thêm nhiều loại máy và bắt thay đổi của runner image.
+  schedule:
+    - cron: "0 20 * * 0"
 
 permissions:
   contents: read
@@ -23,14 +27,39 @@ env:
     USE_THREAD=0 USE_LOCKING=1 NO_AFFINITY=1 NO_LAPACK=1 NOFORTRAN=1
 
 jobs:
-  build-test:
-    name: build và test
-    runs-on: ubuntu-24.04
+  test:
+    name: test (${{ matrix.ten }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Bản chuẩn: thêm kiểm định dạng và clippy.
+          - { ten: ubuntu-24.04, os: ubuntu-24.04, lint: true, ubsan: false }
+          # gcc và glibc cũ hơn, mới hơn.
+          - { ten: ubuntu-22.04, os: ubuntu-22.04, lint: false, ubsan: false }
+          - { ten: ubuntu-26.04, os: ubuntu-26.04, lint: false, ubsan: false }
+          # Kernel C biên dịch kèm UBSan: hành vi không xác định làm test chết ngay.
+          - { ten: ubsan, os: ubuntu-24.04, lint: false, ubsan: true }
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Ghi lại phần cứng của runner
+        env:
+          TEN: ${{ matrix.ten }}
+        run: |
+          {
+            echo "### $TEN"
+            echo '```'
+            lscpu | grep -E 'Model name|^CPU\(s\)|per core|per socket'
+            if grep -qw avx512f /proc/cpuinfo; then echo "AVX-512: có"; else echo "AVX-512: không"; fi
+            gcc --version | head -n 1
+            ldd --version | head -n 1
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       # strace: một ca trong tests/blas_init.rs cần. libvulkan1: build cả làn gpu;
       # runner không có GPU nên các ca cần GPU tự bỏ qua.
@@ -44,7 +73,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.local/openblas-mll
-          key: openblas-${{ env.OPENBLAS_VERSION }}-ubuntu-24.04-${{ env.OPENBLAS_FLAGS }}
+          key: openblas-${{ env.OPENBLAS_VERSION }}-${{ matrix.os }}-${{ env.OPENBLAS_FLAGS }}
 
       - name: Build OpenBLAS
         if: steps.openblas.outputs.cache-hit != 'true'
@@ -59,8 +88,9 @@ jobs:
           make -C "$src" $OPENBLAS_FLAGS PREFIX="$HOME/.local/openblas-mll" install
 
       # Lưu ngay sau khi build, để test đỏ cũng không phải build lại OpenBLAS.
+      # Bản ubsan dùng chung cache với ubuntu-24.04 nên không lưu.
       - name: Lưu OpenBLAS vào cache
-        if: steps.openblas.outputs.cache-hit != 'true'
+        if: steps.openblas.outputs.cache-hit != 'true' && !matrix.ubsan
         uses: actions/cache/save@v6
         with:
           path: ~/.local/openblas-mll
@@ -76,14 +106,24 @@ jobs:
             echo "MLL_JOBS=$(nproc)"
           } >> "$GITHUB_ENV"
 
+      # Chế độ trap: không cần thư viện chạy của UBSan và không thêm symbol nào
+      # (build.rs cấm symbol dữ liệu ghi được). Vì lý do đó ASan chưa dùng được.
+      - name: Bật UBSan cho kernel C
+        if: matrix.ubsan
+        run: |
+          cc="$RUNNER_TEMP/ubsan-cc"
+          printf '%s\n' '#!/bin/sh' \
+            'exec gcc "$@" -fsanitize=undefined,float-cast-overflow -fsanitize-trap=all' > "$cc"
+          chmod +x "$cc"
+          echo "MLL_CC=$cc" >> "$GITHUB_ENV"
+
       - name: Cài Rust theo rust-toolchain.toml
         run: |
           rustup toolchain install
           rustc --version
-          gcc --version | head -n 1
-          lscpu | grep -E 'Model name|^CPU\(s\)|per core'
 
       - name: Kiểm định dạng
+        if: matrix.lint
         run: cargo fmt --all -- --check
 
       # Build workspace, biên dịch từng file C, kiểm symbol cấm.
@@ -92,6 +132,7 @@ jobs:
 
       # build_all.sh cũng chạy clippy nhưng không fail; bước này làm CI đỏ khi có cảnh báo.
       - name: Clippy
+        if: matrix.lint
         run: >-
           CARGO_TARGET_DIR="$MLL_BUILD_DIR/cargo"
           cargo clippy --workspace --all-targets --features fault-injection --offline --locked
@@ -110,6 +151,112 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: mll-logs
+          name: mll-logs-${{ matrix.ten }}
           path: ${{ runner.temp }}/mll-build/logs
           if-no-files-found: ignore
+
+  cai-dat-sach:
+    name: cài đặt sạch theo README
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Ghi lại phần cứng của runner
+        run: |
+          {
+            echo "### cài đặt sạch"
+            echo '```'
+            lscpu | grep -E 'Model name|^CPU\(s\)|per core|per socket'
+            if grep -qw avx512f /proc/cpuinfo; then echo "AVX-512: có"; else echo "AVX-512: không"; fi
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Chỉ những gói README nêu (libvulkan1 là phần không bắt buộc, cho làn gpu).
+      - name: Cài gói theo README
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev make git libvulkan1
+
+      # Không dùng cache: kiểm đúng việc một máy mới phải làm.
+      - name: Build OpenBLAS theo README
+        run: |
+          src="$RUNNER_TEMP/OpenBLAS"
+          git clone --depth 1 --branch "v$OPENBLAS_VERSION" https://github.com/OpenMathLib/OpenBLAS.git "$src"
+          # shellcheck disable=SC2086
+          make -C "$src" -j"$(nproc)" $OPENBLAS_FLAGS libs netlib shared > "$src/build.log" 2>&1 \
+            || { tail -n 100 "$src/build.log"; exit 1; }
+          # shellcheck disable=SC2086
+          make -C "$src" $OPENBLAS_FLAGS PREFIX="$HOME/.local/openblas-mll" install
+          lib="$HOME/.local/openblas-mll/lib"
+          {
+            echo "MLL_OPENBLAS_DIR=$lib"
+            echo "LD_LIBRARY_PATH=$lib"
+          } >> "$GITHUB_ENV"
+
+      - name: Build bản phát hành
+        run: |
+          rustup toolchain install
+          cargo build --release --locked -p mll-cli
+
+      # Chương trình lấy thẳng từ README.md, nên README lệch với mll thì job này đỏ.
+      - name: Chạy các ví dụ trong README
+        shell: bash
+        run: |
+          mll="$PWD/target/release/mll"
+          readme="$PWD/README.md"
+          # In khối ```mll đầu tiên của README bắt đầu bằng chuỗi $1.
+          khoi() {
+            awk -v head="$1" '
+              /^```mll$/ { inside = 1; buf = ""; next }
+              inside && /^```$/ { if (index(buf, head) == 1) { printf "%s", buf; found = 1; exit }; inside = 0; next }
+              inside { buf = buf $0 "\n" }
+              END { exit !found }' "$readme"
+          }
+          mkdir "$RUNNER_TEMP/vi-du"
+          cd "$RUNNER_TEMP/vi-du"
+          khoi "train Chain" > chain.mll
+          khoi "train Fit" > fit.mll
+          khoi "infer TinyLM" > gen.mll
+
+          echo "== chain.mll"
+          for lane in ref fast; do
+            MLL_KERNEL_PATH=$lane "$mll" run chain.mll > chain.out
+            cat chain.out
+            grep -Fx 't2 = t1 @ b: [37.0 54.0; 81.0 118.0]' chain.out
+          done
+
+          echo "== fit.mll"
+          # data.ckpt: cùng các byte mà đoạn tạo dữ liệu trong README ghi ra.
+          # x = [1 2; -1 0.5; 0.25 -2; 3 1], t = [0; -2.5; 2.5; 5]
+          {
+            printf 'MLLCKP01\x01\0\0\0\x02\0\0\0'
+            printf '\x01\0x\x02\0\0\0\x02\0\0\0\x04\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x20\0\0\0\0\0\0\0'
+            printf '\0\0\x80\x3f\0\0\0\x40\0\0\x80\xbf\0\0\0\x3f\0\0\x80\x3e\0\0\0\xc0\0\0\x40\x40\0\0\x80\x3f'
+            printf '\x01\0t\x02\0\0\0\x02\0\0\0\x04\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x10\0\0\0\0\0\0\0'
+            printf '\0\0\0\0\0\0\x20\xc0\0\0\x20\x40\0\0\xa0\x40'
+          } > data.ckpt
+          "$mll" run fit.mll > fit.out 2>&1 || { cat fit.out; exit 1; }
+          tail -n 5 fit.out
+          grep -F 'param w: [2.0; -1.0]' fit.out
+
+          echo "== gen.mll"
+          printf 'MLLTOK01\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0' > prompt.tok
+          "$mll" run --no-tensors --input prompt=prompt.tok gen.mll > gen.out 2>&1 || { cat gen.out; exit 1; }
+          cat gen.out
+          grep -F 's: prompt 3 tokens' gen.out
+
+      # Runner không có GPU: làn gpu phải dừng với N-0044, không tự chuyển sang CPU.
+      - name: Làn gpu trên máy không có GPU
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/vi-du"
+          if MLL_KERNEL_PATH=gpu "$GITHUB_WORKSPACE/target/release/mll" run chain.mll > gpu.out 2>&1; then
+            cat gpu.out
+            echo "làn gpu chạy được trên máy không có GPU"
+            exit 1
+          fi
+          cat gpu.out
+          grep -F 'N-0044' gpu.out
