@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# OpenBLAS: đúng phiên bản và đúng cờ như mục "Cài đặt" trong README.md.
+# mll từ chối chạy với bản OpenBLAS khác.
+env:
+  OPENBLAS_VERSION: "0.3.29"
+  OPENBLAS_FLAGS: >-
+    TARGET=HASWELL DYNAMIC_ARCH=1 DYNAMIC_LIST=HASWELL
+    USE_THREAD=0 USE_LOCKING=1 NO_AFFINITY=1 NO_LAPACK=1 NOFORTRAN=1
+
+jobs:
+  build-test:
+    name: build và test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # strace: một ca trong tests/blas_init.rs cần. libvulkan1: build cả làn gpu;
+      # runner không có GPU nên các ca cần GPU tự bỏ qua.
+      - name: Cài gói hệ thống
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev make git strace libvulkan1
+
+      - name: Khôi phục OpenBLAS từ cache
+        id: openblas
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.local/openblas-mll
+          key: openblas-${{ env.OPENBLAS_VERSION }}-ubuntu-24.04-${{ env.OPENBLAS_FLAGS }}
+
+      - name: Build OpenBLAS
+        if: steps.openblas.outputs.cache-hit != 'true'
+        # OPENBLAS_FLAGS cố ý không đặt trong ngoặc kép: mỗi cờ là một đối số của make.
+        run: |
+          src="$RUNNER_TEMP/OpenBLAS"
+          git clone --depth 1 --branch "v$OPENBLAS_VERSION" https://github.com/OpenMathLib/OpenBLAS.git "$src"
+          # shellcheck disable=SC2086
+          make -C "$src" -j"$(nproc)" $OPENBLAS_FLAGS libs netlib shared > "$src/build.log" 2>&1 \
+            || { tail -n 100 "$src/build.log"; exit 1; }
+          # shellcheck disable=SC2086
+          make -C "$src" $OPENBLAS_FLAGS PREFIX="$HOME/.local/openblas-mll" install
+
+      # Lưu ngay sau khi build, để test đỏ cũng không phải build lại OpenBLAS.
+      - name: Lưu OpenBLAS vào cache
+        if: steps.openblas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.local/openblas-mll
+          key: ${{ steps.openblas.outputs.cache-primary-key }}
+
+      - name: Đặt biến môi trường
+        run: |
+          lib="$HOME/.local/openblas-mll/lib"
+          {
+            echo "MLL_OPENBLAS_DIR=$lib"
+            echo "LD_LIBRARY_PATH=$lib"
+            echo "MLL_BUILD_DIR=$RUNNER_TEMP/mll-build"
+            echo "MLL_JOBS=$(nproc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Cài Rust theo rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+          gcc --version | head -n 1
+          lscpu | grep -E 'Model name|^CPU\(s\)|per core'
+
+      - name: Kiểm định dạng
+        run: cargo fmt --all -- --check
+
+      # Build workspace, biên dịch từng file C, kiểm symbol cấm. Clippy chạy ở đây
+      # nhưng chỉ để tham khảo (xem bước in log clippy).
+      - name: Build
+        run: bash tools/build_all.sh
+
+      - name: Test
+        run: bash tools/test_all.sh
+
+      - name: In log clippy
+        if: ${{ !cancelled() }}
+        run: cat "$MLL_BUILD_DIR/logs/build_clippy.log" || true
+
+      - name: In phần lỗi trong log
+        if: failure()
+        run: |
+          tail -n 60 "$MLL_BUILD_DIR/logs/build_all.log" || true
+          grep -nE -A5 'FAIL|FAILED|panicked|^error' "$MLL_BUILD_DIR/logs/test_cargo.log" | tail -n 200 || true
+
+      - name: Lưu log khi lỗi
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mll-logs
+          path: ${{ runner.temp }}/mll-build/logs
+          if-no-files-found: ignore
