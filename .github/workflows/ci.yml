@@ -86,17 +86,19 @@ jobs:
       - name: Kiểm định dạng
         run: cargo fmt --all -- --check
 
-      # Build workspace, biên dịch từng file C, kiểm symbol cấm. Clippy chạy ở đây
-      # nhưng chỉ để tham khảo (xem bước in log clippy).
+      # Build workspace, biên dịch từng file C, kiểm symbol cấm.
       - name: Build
         run: bash tools/build_all.sh
 
+      # build_all.sh cũng chạy clippy nhưng không fail; bước này làm CI đỏ khi có cảnh báo.
+      - name: Clippy
+        run: >-
+          CARGO_TARGET_DIR="$MLL_BUILD_DIR/cargo"
+          cargo clippy --workspace --all-targets --features fault-injection --offline --locked
+          -- -D warnings
+
       - name: Test
         run: bash tools/test_all.sh
-
-      - name: In log clippy
-        if: ${{ !cancelled() }}
-        run: cat "$MLL_BUILD_DIR/logs/build_clippy.log" || true
 
       - name: In phần lỗi trong log
         if: failure()

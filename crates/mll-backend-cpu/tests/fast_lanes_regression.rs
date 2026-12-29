@@ -77,7 +77,7 @@ fn embed(v: usize, d: usize, sw0: i64, sw1: i64, idx: &[i32]) -> (Vec<f32>, Vec<
 
     let run = |fast: bool| {
         let mut out = vec![0.0f32; n * d];
-        let to = strided(out.as_ptr(), F32, &out_shape, &out_stride);
+        let to = strided(out.as_mut_ptr(), F32, &out_shape, &out_stride);
         let ti = strided(idx.as_ptr(), I32, &idx_shape, &idx_stride);
         let tw = strided(weight.as_ptr(), F32, &w_shape, &w_stride);
         // SAFETY: các tensor trỏ vào Vec sống suốt lời gọi, không giao nhau; ws đủ
@@ -179,7 +179,7 @@ fn masked_fill_fast_does_not_read_past_a_four_byte_mask_at_page_end() {
 
     let run = |fast: bool| {
         let mut out = [0.0f64; 4];
-        let to = strided(out.as_ptr(), F64, &shape, &stride);
+        let to = strided(out.as_mut_ptr(), F64, &shape, &stride);
         let tx = strided(x.as_ptr(), F64, &shape, &stride);
         let tm = strided(mask_ptr.cast_const(), BOOL, &shape, &stride);
         // SAFETY: out và x là Vec/mảng sống suốt lời gọi; mask là bốn byte đã ghi ở trên.
@@ -222,7 +222,7 @@ fn masked_fill_fast_matches_ref_for_many_lengths_and_masks() {
 
         let run = |fast: bool| {
             let mut out = vec![0.0f64; n];
-            let to = strided(out.as_ptr(), F64, &shape, &stride);
+            let to = strided(out.as_mut_ptr(), F64, &shape, &stride);
             let tx = strided(x.as_ptr(), F64, &shape, &stride);
             let tm = strided(mask.as_ptr(), BOOL, &shape, &stride);
             // SAFETY: các buffer là Vec sống suốt lời gọi, không giao nhau; ws đủ và căn 64.
