@@ -1,6 +1,6 @@
 /*
- * vk_abi.h: phần Vulkan 1.0 mà vk_matmul.c dùng, khai báo tay như cblas ở g1/matmul.c, nên build
- * không cần Vulkan SDK hay header. Tên kiểu và hằng có tiền tố mll_/MLL_ để chương trình kiểm có
+ * vk_abi.h: phần Vulkan 1.0 (cùng hai extension hỏi và bật float controls) mà vk_matmul.c dùng,
+ * khai báo tay như cblas ở g1/matmul.c, nên build không cần Vulkan SDK hay header. Tên kiểu và hằng có tiền tố mll_/MLL_ để chương trình kiểm có
  * thể include cả vulkan.h thật và so sizeof, offsetof, giá trị hằng.
  *
  * Handle dispatchable là con trỏ; handle non-dispatchable khai uint64_t (trên x86_64 và aarch64
@@ -24,6 +24,7 @@ enum {
     MLL_VK_INCOMPLETE = 5,
     MLL_VK_ERROR_OUT_OF_HOST_MEMORY = -1,
     MLL_VK_ERROR_OUT_OF_DEVICE_MEMORY = -2,
+    MLL_VK_ERROR_EXTENSION_NOT_PRESENT = -7,
 
     MLL_VK_ST_APPLICATION_INFO = 0,
     MLL_VK_ST_INSTANCE_CREATE_INFO = 1,
@@ -45,6 +46,8 @@ enum {
     MLL_VK_ST_COMMAND_BUFFER_ALLOCATE_INFO = 40,
     MLL_VK_ST_COMMAND_BUFFER_BEGIN_INFO = 42,
     MLL_VK_ST_MEMORY_BARRIER = 46,
+    MLL_VK_ST_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
+    MLL_VK_ST_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES = 1000197000,
 
     MLL_VK_API_VERSION_1_0 = 1 << 22,
     MLL_VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1,
@@ -233,6 +236,44 @@ typedef struct mll_VkPhysicalDeviceProperties {
     mll_VkPhysicalDeviceLimits limits;
     uint32_t sparseProperties[5];
 } mll_VkPhysicalDeviceProperties;
+
+typedef struct mll_VkExtensionProperties {
+    char extensionName[256];
+    uint32_t specVersion;
+} mll_VkExtensionProperties;
+
+typedef struct mll_VkPhysicalDeviceProperties2 {
+    int32_t sType;
+    void *pNext;
+    mll_VkPhysicalDeviceProperties properties;
+} mll_VkPhysicalDeviceProperties2;
+
+typedef struct mll_VkPhysicalDeviceFloatControlsProperties {
+    int32_t sType;
+    void *pNext;
+    int32_t denormBehaviorIndependence;
+    int32_t roundingModeIndependence;
+    uint32_t shaderSignedZeroInfNanPreserveFloat16;
+    uint32_t shaderSignedZeroInfNanPreserveFloat32;
+    uint32_t shaderSignedZeroInfNanPreserveFloat64;
+    uint32_t shaderDenormPreserveFloat16;
+    uint32_t shaderDenormPreserveFloat32;
+    uint32_t shaderDenormPreserveFloat64;
+    uint32_t shaderDenormFlushToZeroFloat16;
+    uint32_t shaderDenormFlushToZeroFloat32;
+    uint32_t shaderDenormFlushToZeroFloat64;
+    uint32_t shaderRoundingModeRTEFloat16;
+    uint32_t shaderRoundingModeRTEFloat32;
+    uint32_t shaderRoundingModeRTEFloat64;
+    uint32_t shaderRoundingModeRTZFloat16;
+    uint32_t shaderRoundingModeRTZFloat32;
+    uint32_t shaderRoundingModeRTZFloat64;
+} mll_VkPhysicalDeviceFloatControlsProperties;
+
+/* Con trỏ hàm chung mà vkGetInstanceProcAddr trả; ép sang đúng chữ ký trước khi gọi. */
+typedef void (*mll_PFN_vkVoidFunction)(void);
+typedef void (*mll_PFN_vkGetPhysicalDeviceProperties2KHR)(mll_VkPhysicalDevice physical,
+                                                          mll_VkPhysicalDeviceProperties2 *props);
 
 typedef struct mll_VkQueueFamilyProperties {
     uint32_t queueFlags;
@@ -435,6 +476,10 @@ int32_t vkEnumeratePhysicalDevices(mll_VkInstance instance, uint32_t *count,
                                    mll_VkPhysicalDevice *devices);
 void vkGetPhysicalDeviceProperties(mll_VkPhysicalDevice physical,
                                    mll_VkPhysicalDeviceProperties *props);
+int32_t vkEnumerateDeviceExtensionProperties(mll_VkPhysicalDevice physical, const char *layer,
+                                             uint32_t *count,
+                                             mll_VkExtensionProperties *properties);
+mll_PFN_vkVoidFunction vkGetInstanceProcAddr(mll_VkInstance instance, const char *name);
 void vkGetPhysicalDeviceQueueFamilyProperties(mll_VkPhysicalDevice physical, uint32_t *count,
                                               mll_VkQueueFamilyProperties *families);
 void vkGetPhysicalDeviceMemoryProperties(mll_VkPhysicalDevice physical,

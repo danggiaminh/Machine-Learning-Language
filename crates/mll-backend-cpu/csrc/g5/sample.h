@@ -40,6 +40,17 @@
  *   bf16/f16 đọc lên f32 chính xác; chỉ số kết quả là i64 nên không có
  *   ghi RNE nào ngoài chính các logit đã đọc.
  *
+ * Nhiệt độ rất nhỏ (đường logit thô), theo từng hàng, khi:
+ * - temperature đổi sang float không còn là số chuẩn (0 hay dưới chuẩn; chỉ
+ *   f32/bf16/f16), hoặc
+ * - đường ở trên không mẫu được hàng đó: logit / temperature tràn thành ±inf
+ *   làm softmax ra NaN.
+ * Đường này xếp hạng top-k trên chính logit (cùng thứ tự), trọng số của ứng
+ * viên giữ là exp((logit - max) / temperature) ở double với max là logit giữ lớn
+ * nhất (bằng max thì chia đều, thấp hơn max nhiều lần temperature thì về 0),
+ * cùng u và phép chọn như trên. Hàng có NaN hay +inf trong tập giữ, hoặc không
+ * có logit giữ hữu hạn, vẫn là MLL_E_INDEX.
+ *
  * Cài đặt top-k (keep = top_k sau khi kẹp như trên; chỉ lọc khi keep < C):
  * - Khóa thứ tự: giá trị đã chia temperature ở kiểu tính (đúng phép chia của
  *   softmax ở trên) đổi sang số nguyên không dấu đơn điệu, 32 bit cho
@@ -63,7 +74,8 @@
  * - Chi phí mỗi hàng O(C) với mọi top_k. Bước 11: khi lọc 4 hoặc 8 lượt đếm,
  *   rồi lượt max và lượt tổng. Bước 12: một hàng thì chỉ lượt chọn (dừng sớm);
  *   nhiều hàng thì làm lại bước 11 cho hàng đó rồi lượt chọn. Stack thêm
- *   2 KiB cho histogram; không dùng workspace.
+ *   2 KiB cho histogram; không dùng workspace. Hàng đi đường logit thô tính
+ *   biên, max, tổng và chọn ở cả bước 11 lẫn bước 12.
  *
  * Hàng lỗi (MLL_E_INDEX, dữ liệu lúc chạy thuộc lớp D):
  * - C = 0 với ít nhất một hàng: không có ứng viên nào -> MLL_E_INDEX.
@@ -151,12 +163,10 @@
  *   khóa nhỏ hơn khóa NaN.
  * - logits đổi giữa bước 11 và 12 (vi phạm điều kiện gọi): MLL_E_ALIAS_PHYS như
  *   bước 12; mọi lần đọc vẫn nằm trong khoảng byte đã kiểm ở bước 8.
- * - temperature rất nhỏ làm logit/temperature tràn thành ±inf ở kiểu tính:
- *   hàng chứa +inf sau chia cho m = +inf, exp(+inf - +inf) là NaN, tổng NaN
- *   -> MLL_E_INDEX ở bước 11 như hàng NaN (đúng khuôn softmax với hàng có
- *   +inf). Xác suất suy biến một ứng viên thắng chỉ xảy ra khi max hữu hạn
- *   (logit hữu hạn lớn nhất thắng các logit hữu hạn còn lại đã exp về 0).
- *   Không bật bẫy FP. Thứ hạng top-k xét trên giá trị đã chia temperature.
+ * - temperature rất nhỏ làm logit/temperature tràn thành ±inf hay temperature
+ *   float về 0: hàng đi đường logit thô (Nhiệt độ rất nhỏ) nên logit hữu hạn
+ *   vẫn mẫu được. Không bật bẫy FP. Thứ hạng top-k xét trên giá trị đã chia
+ *   temperature (đường logit thô: trên logit, cùng thứ tự).
  * - seed trùng giữa các lần gọi: cùng đầu vào và cùng seed cho cùng chỉ số;
  *   đó là ngữ nghĩa tất định đã khai, bên gọi chịu trách nhiệm phân biệt.
  * - Bộ đệm thật nhỏ hơn [lo, hi): bên gọi chịu trách nhiệm.

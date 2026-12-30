@@ -1,11 +1,12 @@
 /*
  * vk_matmul.c: matmul f32 qua Vulkan compute; hợp đồng ở vk_matmul.h. Vulkan khai báo tay ở
- * vk_abi.h, SPIR-V nhúng ở shaders/matmul_spv.h (nguồn shaders/matmul.comp).
+ * vk_abi.h, SPIR-V nhúng ở shaders/matmul_spv.h và matmul_ftz_spv.h (nguồn shaders/matmul.comp).
  */
 #include <stdint.h>
 #include <string.h>
 
 #include "g1/matmul.h"
+#include "gpu/shaders/matmul_ftz_spv.h"
 #include "gpu/shaders/matmul_spv.h"
 #include "gpu/vk_abi.h"
 #include "gpu/vk_matmul.h"
@@ -17,6 +18,8 @@
 #define VKM_TIMEOUT_NS ((uint64_t)60 * 1000000000u)
 #define VKM_MAX_DEVICES 16u
 #define VKM_MAX_FAMILIES 16u
+/* Số extension thiết bị đọc khi tìm VK_KHR_shader_float_controls (HD 520: 185). */
+#define VKM_MAX_EXTENSIONS 512u
 /* Khối C (hàng, cột) của một workgroup (matmul.comp), bước chia submit theo K, số hàng chép một
  * lượt của vkm_pack_b, giới hạn chỉ số 32 bit của shader. */
 #define VKM_ROWS 12
@@ -61,6 +64,8 @@ typedef struct vkm_ctx {
     uint32_t max_storage_range;
     uint32_t max_groups_x;
     uint32_t max_groups_y;
+    /* 1: pipeline dùng bản SPIR-V giữ số dưới chuẩn (vkm_denorm_preserve). */
+    int32_t denorm_preserve;
     int32_t broken;
     mll_VkPhysicalDeviceMemoryProperties memory_props;
 } vkm_ctx;
@@ -192,6 +197,39 @@ static mll_status vkm_pick_device(vkm_ctx *c, mll_vk_info *info, mll_vk_error *e
     return MLL_OK;
 }
 
+/* 1 khi thiết bị đã chọn giữ được số dưới chuẩn f32: có VK_KHR_shader_float_controls và
+ * shaderDenormPreserveFloat32. Instance phải bật VK_KHR_get_physical_device_properties2. */
+static int vkm_denorm_preserve(const vkm_ctx *c) {
+    mll_VkExtensionProperties extensions[VKM_MAX_EXTENSIONS];
+    mll_VkPhysicalDeviceFloatControlsProperties floats = {0};
+    mll_VkPhysicalDeviceProperties2 props = {0};
+    mll_PFN_vkGetPhysicalDeviceProperties2KHR query;
+    uint32_t count = VKM_MAX_EXTENSIONS;
+    uint32_t i = 0;
+    int32_t r = vkEnumerateDeviceExtensionProperties(c->physical, NULL, &count, extensions);
+
+    if (r != MLL_VK_SUCCESS && r != MLL_VK_INCOMPLETE) {
+        return 0;
+    }
+    while (i < count && i < VKM_MAX_EXTENSIONS &&
+           strcmp(extensions[i].extensionName, "VK_KHR_shader_float_controls") != 0) {
+        i++;
+    }
+    if (i >= count || i >= VKM_MAX_EXTENSIONS) {
+        return 0;
+    }
+    query = (mll_PFN_vkGetPhysicalDeviceProperties2KHR)vkGetInstanceProcAddr(
+        c->instance, "vkGetPhysicalDeviceProperties2KHR");
+    if (query == NULL) {
+        return 0;
+    }
+    floats.sType = MLL_VK_ST_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+    props.sType = MLL_VK_ST_PHYSICAL_DEVICE_PROPERTIES_2;
+    props.pNext = &floats;
+    query(c->physical, &props);
+    return floats.shaderDenormPreserveFloat32 != 0u;
+}
+
 static mll_status vkm_create_pipeline(vkm_ctx *c, mll_vk_error *err) {
     mll_VkShaderModuleCreateInfo module = {0};
     mll_VkDescriptorSetLayoutBinding bindings[3] = {{0}};
@@ -203,8 +241,8 @@ static mll_status vkm_create_pipeline(vkm_ctx *c, mll_vk_error *err) {
 
     /* Khi vkCreate* hỏng, handle đầu ra không xác định: mỗi nhánh lỗi đặt lại 0 để vkm_destroy bỏ qua. */
     module.sType = MLL_VK_ST_SHADER_MODULE_CREATE_INFO;
-    module.codeSize = sizeof mll_matmul_spv;
-    module.pCode = mll_matmul_spv;
+    module.codeSize = c->denorm_preserve != 0 ? sizeof mll_matmul_spv : sizeof mll_matmul_ftz_spv;
+    module.pCode = c->denorm_preserve != 0 ? mll_matmul_spv : mll_matmul_ftz_spv;
     r = vkCreateShaderModule(c->device, &module, NULL, &c->shader);
     if (r != MLL_VK_SUCCESS) {
         c->shader = 0;
@@ -310,6 +348,9 @@ static mll_status vkm_init(vkm_ctx *c, mll_vk_info *info, mll_vk_error *err) {
     mll_VkDeviceQueueCreateInfo queue = {0};
     mll_VkDeviceCreateInfo device = {0};
     float priority = 1.0f;
+    /* Instance 1.0 cần extension này để hỏi và bật float controls của thiết bị. */
+    const char *const properties2 = "VK_KHR_get_physical_device_properties2";
+    const char *const float_controls = "VK_KHR_shader_float_controls";
     mll_status st;
     int32_t r;
 
@@ -318,7 +359,13 @@ static mll_status vkm_init(vkm_ctx *c, mll_vk_info *info, mll_vk_error *err) {
     app.apiVersion = MLL_VK_API_VERSION_1_0;
     instance.sType = MLL_VK_ST_INSTANCE_CREATE_INFO;
     instance.pApplicationInfo = &app;
+    instance.enabledExtensionCount = 1;
+    instance.ppEnabledExtensionNames = &properties2;
     r = vkCreateInstance(&instance, NULL, &c->instance);
+    if (r == MLL_VK_ERROR_EXTENSION_NOT_PRESENT) {
+        instance.enabledExtensionCount = 0;
+        r = vkCreateInstance(&instance, NULL, &c->instance);
+    }
     if (r != MLL_VK_SUCCESS) {
         c->instance = NULL;
         return vkm_fail(err, MLL_VK_STAGE_INSTANCE, r);
@@ -334,6 +381,9 @@ static mll_status vkm_init(vkm_ctx *c, mll_vk_info *info, mll_vk_error *err) {
     device.sType = MLL_VK_ST_DEVICE_CREATE_INFO;
     device.queueCreateInfoCount = 1;
     device.pQueueCreateInfos = &queue;
+    c->denorm_preserve = instance.enabledExtensionCount != 0u && vkm_denorm_preserve(c);
+    device.enabledExtensionCount = c->denorm_preserve != 0 ? 1u : 0u;
+    device.ppEnabledExtensionNames = &float_controls;
     r = vkCreateDevice(c->physical, &device, NULL, &c->device);
     if (r != MLL_VK_SUCCESS) {
         c->device = NULL;

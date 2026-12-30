@@ -442,6 +442,47 @@ fn case_threshold() {
     check_close(&a, &b, &got, &want, "lane ngưỡng");
 }
 
+/// Đầu vào f32 dưới chuẩn nhân với số lớn: tích nằm trong vùng chuẩn, nên GPU không được đưa
+/// đầu vào dưới chuẩn về 0 (làm mọi tích thành 0 và lệch xa `ref`).
+fn case_denormal_inputs() {
+    let (m, k, n) = (16, 32, 16);
+    let rm = Layout::RowMajor;
+    let mut a = Mat::filled(m, k, rm, 0.0);
+    let mut b = Mat::filled(k, n, rm, 0.0);
+    for i in 0..m {
+        for t in 0..k {
+            // Bit 1..0x7fffff là f32 dưới chuẩn (không có số mũ).
+            let bits = ((i * k + t) as u32 * 7919) % 0x007f_ffff + 1;
+            let sign = if (i + t) % 3 == 0 { -1.0 } else { 1.0 };
+            a.set(i, t, sign * f32::from_bits(bits));
+        }
+    }
+    for t in 0..k {
+        for j in 0..n {
+            let sign = if (t * n + j) % 5 == 0 { -1.0 } else { 1.0 };
+            b.set(t, j, sign * 1.0e30 * (1.0 + j as f32 / 16.0));
+        }
+    }
+    let want = Mat::filled(m, n, rm, SENTINEL);
+    let got = Mat::filled(m, n, rm, SENTINEL);
+    run_ref(&want.desc(), &a.desc(), &b.desc()).expect("ref đầu vào dưới chuẩn");
+    let before = gpu::matmul_calls();
+    assert!(
+        run_gpu_only(&got.desc(), &a.desc(), &b.desc(), 1).expect("gpu đầu vào dưới chuẩn"),
+        "GPU phải nhận ca đầu vào dưới chuẩn"
+    );
+    assert_eq!(
+        gpu::matmul_calls(),
+        before + 1,
+        "ca đầu vào dưới chuẩn phải chạy GPU"
+    );
+    assert!(
+        got.data.iter().any(|&v| v != 0.0),
+        "GPU trả toàn số 0 cho đầu vào dưới chuẩn"
+    );
+    check_close(&a, &b, &got, &want, "đầu vào dưới chuẩn");
+}
+
 /// Tiến trình con: loader Vulkan không thấy GPU nào; init phải báo N-0044.
 fn case_init_unavailable() {
     match gpu::init() {
@@ -524,7 +565,8 @@ fn main() {
         }
     };
     println!("GPU: {} (driver {})", device.name, device.driver());
-    let cases: [(&str, fn()); 10] = [
+    let cases: [(&str, fn()); 11] = [
+        ("denormal_inputs", case_denormal_inputs),
         ("shapes", case_shapes),
         ("layouts", case_layouts),
         ("chunked", case_chunked),

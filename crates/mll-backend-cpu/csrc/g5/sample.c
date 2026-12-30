@@ -406,6 +406,83 @@ static int64_t smp_row_pick_f32kind(const mll_tensor *x, int64_t off_x, int64_t 
     return chosen;
 }
 
+/* ---- Một hàng trên logit thô (sample.h, Nhiệt độ rất nhỏ) ---- */
+
+/* Logit thô ở double; f32/bf16/f16 đổi chính xác. */
+static double smp_load_raw(const mll_tensor *x, int64_t off) {
+    if (x->dtype == MLL_F64) {
+        return ((const double *)x->data)[off];
+    }
+    return (double)smp_load_div_temp(x->dtype, x->data, off, 1.0f);
+}
+
+/* smp_cut_take_* trên logit thô v, biên tính ở temperature = 1. */
+static int smp_take_raw(int32_t dtype, const smp_cut64 *cut64, const smp_cut32 *cut32, double v,
+                        int64_t *eq_seen) {
+    return (dtype == MLL_F64) ? smp_cut_take_f64(cut64, v, eq_seen)
+                              : smp_cut_take_f32(cut32, (float)v, eq_seen);
+}
+
+/* Tiền kiểm và chọn một hàng: top-k theo thứ hạng của logit, trọng số
+ * exp((logit - max) / temperature) ở double. Trả chỉ số chọn theo u như
+ * smp_row_pick_*, hoặc -1 khi hàng không mẫu được (NaN hay +inf trong tập giữ,
+ * hay tập giữ không có logit hữu hạn). */
+static int64_t smp_row_raw(const mll_tensor *x, int64_t off_x, int64_t classes, int64_t keep,
+                           double temp, double u) {
+    int64_t sx = x->stride[x->ndim - 1];
+    smp_cut64 cut64 = {0u, 0, 0};
+    smp_cut32 cut32 = {0u, 0, 0};
+    double mx = -INFINITY;
+    double total = 0.0;
+    double acc = 0.0;
+    double threshold;
+    int64_t eq_seen = 0;
+    int64_t chosen = -1;
+    int64_t j;
+
+    if (x->dtype == MLL_F64) {
+        smp_cut_find_f64(x, off_x, classes, keep, 1.0, &cut64);
+    } else {
+        smp_cut_find_f32kind(x, off_x, classes, keep, 1.0f, &cut32);
+    }
+    for (j = 0; j < classes; ++j) {
+        double v = smp_load_raw(x, off_x + j * sx);
+        if (!smp_take_raw(x->dtype, &cut64, &cut32, v, &eq_seen)) {
+            continue;
+        }
+        if (v != v || v == INFINITY) {
+            return -1;
+        }
+        if (v > mx) {
+            mx = v;
+        }
+    }
+    if (mx == -INFINITY) {
+        return -1;
+    }
+    eq_seen = 0;
+    for (j = 0; j < classes; ++j) {
+        double v = smp_load_raw(x, off_x + j * sx);
+        if (smp_take_raw(x->dtype, &cut64, &cut32, v, &eq_seen)) {
+            total = total + exp((v - mx) / temp);
+        }
+    }
+    threshold = u * total;
+    eq_seen = 0;
+    for (j = 0; j < classes; ++j) {
+        double v = smp_load_raw(x, off_x + j * sx);
+        if (!smp_take_raw(x->dtype, &cut64, &cut32, v, &eq_seen)) {
+            continue;
+        }
+        acc = acc + exp((v - mx) / temp);
+        chosen = j;
+        if (acc > threshold) {
+            break;
+        }
+    }
+    return chosen;
+}
+
 /* ---- Kiểm ---- */
 
 static int smp_supported(int32_t dtype) {
@@ -489,6 +566,10 @@ static mll_status smp_exec(const mll_tensor *out, const mll_tensor *logits, doub
     float total32 = 0.0f;
     float temp32 = 0.0f;
     int single = 1;
+    /* f32/bf16/f16: temperature đổi sang float không còn là số chuẩn. */
+    int tiny = 0;
+    /* Kiểu tính mẫu được hàng vừa tiền kiểm (không thì đi đường logit thô). */
+    int direct = 0;
 
     /* 1 */
     st = mll_tensor_check(out);
@@ -541,6 +622,7 @@ static mll_status smp_exec(const mll_tensor *out, const mll_tensor *logits, doub
     }
     if (cx.dtype != MLL_F64) {
         temp32 = (float)temp_d; /* bước 4 đã bảo đảm temp_d <= FLT_MAX */
+        tiny = (temp32 < FLT_MIN) ? 1 : 0;
     }
     /* Một hàng khi mọi chiều hàng bằng 1 (numel(out) > 0 sau bước 6). */
     for (d = 0; d < cx.ndim - 1; ++d) {
@@ -555,15 +637,17 @@ static mll_status smp_exec(const mll_tensor *out, const mll_tensor *logits, doub
         for (d = 0; d < MLL_MAX_DIMS; ++d) idx[d] = 0;
         off_x = 0;
         for (;;) {
-            int ok;
-            if (cx.dtype == MLL_F64) {
-                ok = smp_row_check_f64(&cx, off_x, classes, keep, temp_d, &cut64, &mx64,
-                                       &total64);
-            } else {
-                ok = smp_row_check_f32kind(&cx, off_x, classes, keep, temp32, &cut32, &mx32,
-                                           &total32);
+            direct = 0;
+            if (!tiny) {
+                if (cx.dtype == MLL_F64) {
+                    direct = smp_row_check_f64(&cx, off_x, classes, keep, temp_d, &cut64,
+                                               &mx64, &total64);
+                } else {
+                    direct = smp_row_check_f32kind(&cx, off_x, classes, keep, temp32, &cut32,
+                                                   &mx32, &total32);
+                }
             }
-            if (!ok) {
+            if (!direct && smp_row_raw(&cx, off_x, classes, keep, temp_d, 0.0) < 0) {
                 return MLL_E_INDEX;
             }
             d = row_nd - 1;
@@ -592,18 +676,21 @@ static mll_status smp_exec(const mll_tensor *out, const mll_tensor *logits, doub
         for (;;) {
             double u = smp_uniform(&rng_state);
             int64_t chosen = -1;
-            if (cx.dtype == MLL_F64) {
-                if (single || smp_row_check_f64(&cx, off_x, classes, keep, temp_d, &cut64,
-                                                &mx64, &total64)) {
-                    chosen = smp_row_pick_f64(&cx, off_x, classes, temp_d, &cut64, mx64,
-                                              total64, u);
-                }
+            int ok = direct;
+            if (!single && !tiny) {
+                ok = (cx.dtype == MLL_F64)
+                         ? smp_row_check_f64(&cx, off_x, classes, keep, temp_d, &cut64, &mx64,
+                                             &total64)
+                         : smp_row_check_f32kind(&cx, off_x, classes, keep, temp32, &cut32,
+                                                 &mx32, &total32);
+            }
+            if (!ok) {
+                chosen = smp_row_raw(&cx, off_x, classes, keep, temp_d, u);
+            } else if (cx.dtype == MLL_F64) {
+                chosen = smp_row_pick_f64(&cx, off_x, classes, temp_d, &cut64, mx64, total64, u);
             } else {
-                if (single || smp_row_check_f32kind(&cx, off_x, classes, keep, temp32,
-                                                    &cut32, &mx32, &total32)) {
-                    chosen = smp_row_pick_f32kind(&cx, off_x, classes, temp32, &cut32, mx32,
-                                                  total32, u);
-                }
+                chosen = smp_row_pick_f32kind(&cx, off_x, classes, temp32, &cut32, mx32, total32,
+                                              u);
             }
             if (chosen < 0) {
                 /* X-0230: hàng đã qua bước 11 mà tính lại không mẫu

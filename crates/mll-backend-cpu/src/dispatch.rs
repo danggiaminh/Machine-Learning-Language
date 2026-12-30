@@ -4265,6 +4265,18 @@ fn squeeze_unit_row(mut t: MllTensor) -> MllTensor {
     t
 }
 
+/// Idx là vector `[n]` lưu `[1, n]` (chỉ số `topk` trên vector) trong khi đầu ra
+/// embedding giữ `[n, D]`: bỏ chiều hàng của idx. Ma trận idx `[1, n]` cho đầu
+/// ra `[1, n·D]` nên chỉ khớp điều kiện khi `n = 1`, lúc đó hai cách đọc như
+/// nhau.
+fn vector_idx(idx: MllTensor, out: &MllTensor) -> MllTensor {
+    if idx.ndim == 2 && out.ndim == 2 && out.shape[0] == idx.shape[1] {
+        squeeze_unit_row(idx)
+    } else {
+        idx
+    }
+}
+
 /// `grad_out` của embedding backward: kernel đòi `idx.shape + [D]`, binding
 /// toàn cục giữ đầu ra phẳng 2-D `[r, c·D]` liền (như forward ở
 /// [`run_step`]). Chuyển về 3-D `[r, c, D]`, hay `[D]` khi idx vô hướng
@@ -4292,14 +4304,22 @@ fn backward_embedding_grad_out(
     let flat = cols
         .checked_mul(d)
         .ok_or_else(|| bad("embedding backward: grad_out width overflow".to_string()))?;
-    if g.shape[0] != rows || g.shape[1] != flat || g.stride != [flat, 1, 0, 0, 0, 0, 0, 0] {
+    // Grad rỗng mang stride theo `max(kích thước, 1)` ([`backward_grad_desc`]),
+    // không phải [flat, 1], và không chạm byte nào: không so stride.
+    let empty = rows == 0 || flat == 0;
+    if g.shape[0] != rows
+        || g.shape[1] != flat
+        || (!empty && g.stride != [flat, 1, 0, 0, 0, 0, 0, 0])
+    {
         return Err(bad(format!(
             "embedding backward: grad_out binding must be contiguous [{rows}, {flat}] stride [{flat}, 1]"
         )));
     }
     g.ndim = 3;
     g.shape = [rows, cols, d, 0, 0, 0, 0, 0];
-    g.stride = [flat, d, 1, 0, 0, 0, 0, 0];
+    // Khác rỗng là [c·D, D, 1]; rỗng thì không chiều nào có stride 0.
+    let stride = backward_contiguous_stride(&[rows, cols, d]);
+    g.stride = [stride[0], stride[1], stride[2], 0, 0, 0, 0, 0];
     Ok(g)
 }
 
@@ -5307,6 +5327,7 @@ unsafe fn backward_aux_operand_call(ctx: &BackwardStepCtx<'_>) -> Result<usize, 
         }
         ForwardOp::Embedding { idx, weight } => {
             let (gw, idx, w) = (dest(0)?, fwd(idx), fwd(weight));
+            let idx = vector_idx(idx, &grad_out);
             let go = backward_embedding_grad_out(grad_out, &idx, &w)?;
             match exec {
                 None => unsafe { kernels::mll_embedding_backward_workspace(&gw, &go, &idx, &w) },
@@ -7408,9 +7429,10 @@ unsafe fn run_embedding_segment(
         // chuyển descriptor out thành 3-D NGAY tại điểm gọi
         // embedding. Các vai trò 2-D sau đó không bị ảnh hưởng.
         let mut out = (ctx.tensor_desc)(&emb.out)?;
-        // idx 1-D [n]: out 2-D [n, D] đã đúng idx.shape + [D],
-        // gửi nguyên descriptor, không chuyển hạng. idx vô hướng: out
-        // [1, D] bỏ chiều hàng thành [D].
+        // idx 1-D [n] (hay lưu [1, n], [`vector_idx`]): out 2-D [n, D] đã đúng
+        // idx.shape + [D], gửi nguyên descriptor, không chuyển hạng. idx vô
+        // hướng: out [1, D] bỏ chiều hàng thành [D].
+        let idx = vector_idx(idx, &out);
         let idx_1d = idx.ndim == 1 && out.ndim == 2;
         if idx.ndim == 0 {
             out = squeeze_unit_row(out);

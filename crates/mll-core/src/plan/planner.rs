@@ -6015,6 +6015,13 @@ fn check_paged_attn_elems(call: &PagedAttnCallSpec, q_elem: u64) -> PlannerResul
 /// Nhóm (c) của [`validate_paged_attn_calls`]: số hàng và số cột của `out`,
 /// `tok_seq`, `ctx_len`. `n_tokens` là `N = q.rows / h_q`, đã kiểm chia hết.
 fn check_paged_attn_shapes(call: &PagedAttnCallSpec, n_tokens: u64) -> PlannerResult<()> {
+    // D = 0 không có đường chạy: kernel và pool đòi D >= 1.
+    if call.q.cols == 0 {
+        return Err(PlannerError::PagedAttnShape {
+            call_id: call.id.clone(),
+            detail: "paged_attention requires D >= 1, got q cols = 0".to_string(),
+        });
+    }
     if call.out.rows != call.q.rows || call.out.cols != call.q.cols {
         return Err(PlannerError::PagedAttnShape {
             call_id: call.id.clone(),
@@ -6148,7 +6155,8 @@ fn check_paged_attn_operands(
 /// {f64, f32, bf16, f16} của `paged_attention.h` theo kích thước);
 /// `block_table`/`tok_seq`/`ctx_len` elem == 4 (i32);
 /// (c) hình dạng: `q.rows % h_q == 0`, đặt `N = q.rows / h_q` (checked);
-/// `out` cùng dims với `q`; `tok_seq.rows == N` và `ctx_len.rows == N`;
+/// `D = q.cols >= 1`; `out` cùng dims với `q`; `tok_seq.rows == N` và
+/// `ctx_len.rows == N`;
 /// `tok_seq.cols == 1` và `ctx_len.cols == 1`; `block_table` rows/cols tự
 /// do kể cả 0 (kernel/runtime chặn typed khi dùng);
 /// (d) `scale`: elem 8 nhận mọi f64; elem {2, 4} chỉ reject scale hữu hạn
@@ -6315,6 +6323,12 @@ fn check_paged_kv_write_elems(call: &PagedKvWriteCallSpec) -> PlannerResult<()> 
 /// Nhóm (c) của [`validate_paged_kv_write_calls`]: số hàng và số cột của
 /// `tok_seq`, `tok_pos`. `n_tok` là `Ntok = k_new.rows / h_kv`, đã kiểm chia hết.
 fn check_paged_kv_write_shapes(call: &PagedKvWriteCallSpec, n_tok: u64) -> PlannerResult<()> {
+    if call.k_new.cols == 0 {
+        return Err(PlannerError::PagedKvWriteShape {
+            call_id: call.id.clone(),
+            detail: "paged_kv_write requires D >= 1, got k_new cols = 0".to_string(),
+        });
+    }
     if call.tok_seq.rows != n_tok {
         return Err(PlannerError::PagedKvWriteShape {
             call_id: call.id.clone(),
@@ -6422,7 +6436,7 @@ fn check_paged_kv_write_operands(
 /// `PagedKvWriteShape`;
 /// (b) elem: `k_new`/`v_new` bằng nhau và thuộc {2, 4, 8};
 /// `block_table`/`tok_seq`/`tok_pos` elem == 4 (i32);
-/// (c) hình dạng: `k_new` cùng dims với `v_new` ([Ntok*Hkv, D]);
+/// (c) hình dạng: `k_new` cùng dims với `v_new` ([Ntok*Hkv, D]); `D >= 1`;
 /// `tok_seq.rows == Ntok` và `tok_pos.rows == Ntok`;
 /// `tok_seq.cols == 1` và `tok_pos.cols == 1`; `block_table` rows/cols
 /// tự do kể cả 0 (kernel/runtime chặn typed khi dùng);

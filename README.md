@@ -258,7 +258,9 @@ gpu: 2 matmul call(s) on Intel(R) HD Graphics 520 (SKL GT2) (driver 26.1.1); oth
 
 Không dùng được GPU thì mll dừng với `N-0044` (nêu thiếu gì) và không tự chuyển sang CPU; hãy chạy lại với `MLL_KERNEL_PATH=ref` hoặc `fast`. Không đủ bộ nhớ thì báo `R-0111`.
 
-Kết quả GPU không trùng bit với `ref`. Mỗi phần tử lệch không quá `2·K·2⁻²⁴·(|A|·|B|)`.
+Kết quả GPU không trùng bit với `ref`. Mỗi phần tử lệch không quá `2·K·2⁻²⁴·(|A|·|B|) + K·2⁻¹⁴⁹` (số hạng sau dành cho kết quả dưới chuẩn).
+
+Số dưới chuẩn (|x| < 2⁻¹²⁶) được giữ như trên CPU khi thiết bị có `VK_KHR_shader_float_controls` và `shaderDenormPreserveFloat32` (HD 520 nói trên có cả hai). Thiết bị thiếu một trong hai vẫn chạy được, nhưng driver có thể đưa số dưới chuẩn của toán hạng và kết quả về 0; khi đó giới hạn trên không còn đúng với các số ấy.
 
 ### Tốc độ đã đo
 
@@ -277,11 +279,12 @@ GPU tích hợp này **không nhanh hơn CPU dùng cả hai lõi**. Cả lượt
 
 ### Sửa shader
 
-Shader ở `crates/mll-backend-cpu/csrc/gpu/shaders/matmul.comp`, bản SPIR-V đã biên dịch nằm trong `matmul_spv.h` nên build mll không cần trình biên dịch shader. Sửa shader thì sinh lại header (cần `glslangValidator`):
+Shader ở `crates/mll-backend-cpu/csrc/gpu/shaders/matmul.comp`, hai bản SPIR-V đã biên dịch nằm trong `matmul_spv.h` (giữ số dưới chuẩn) và `matmul_ftz_spv.h` (thiết bị không giữ được) nên build mll không cần trình biên dịch shader. Sửa shader thì sinh lại cả hai header (cần `glslangValidator`):
 
 ```sh
 cd crates/mll-backend-cpu/csrc/gpu/shaders
-glslangValidator -V matmul.comp --vn mll_matmul_spv -o matmul_spv.h
+glslangValidator -V matmul.comp -DMLL_DENORM_PRESERVE --vn mll_matmul_spv -o matmul_spv.h
+glslangValidator -V matmul.comp --vn mll_matmul_ftz_spv -o matmul_ftz_spv.h
 ```
 
 ## Backend
@@ -317,6 +320,17 @@ Chạy test trực tiếp:
 ```sh
 cargo test --workspace --features fault-injection --locked --no-fail-fast
 ```
+
+## Giới hạn đã biết
+
+- `y = argmax(x)` rồi `y = sample(x, ..., 1, ...)` cùng tên `y` chưa khai kiểu báo `U-0203`. Dùng hai tên khác nhau.
+- Trong vòng sinh token, `sample` với `top_k` khác 1 ghi vào tensor khai `i64[]` hoặc `i64[1]` báo `U-0203`. Bỏ dòng khai kiểu.
+- Type checker nhận `!=`, `<=`, `>`, `>=`, mask của `masked_fill` không phải bool và `causal` không phải bool, nhưng `mll run` chưa chạy được (`N-0043`).
+- Tham số hằng sai (`temperature` ≤ 0, `top_k` âm, `topk` với k lớn hơn số cột) báo `N-0043: planner failed` thay vì một lỗi kiểu.
+- Trong `infer`, field có giá trị khởi tạo báo `U-0302`, câu báo không nói rõ nguyên nhân.
+- Làn `ref` và `fast` có thể khác bit của NaN ở `rmsnorm`, `rope`, `max`.
+- `paged_budget` so riêng phần pool và phần metadata, không so tổng hai phần. Tổng bộ nhớ vẫn bị chặn bởi ngân sách chung.
+- Làn `gpu` chưa kiểm `maxBufferSize` của thiết bị. Chỉ ảnh hưởng matmul rất lớn (cỡ 19000 trở lên mỗi chiều trên HD 520), chưa chạy thử.
 
 ## Cấu trúc
 

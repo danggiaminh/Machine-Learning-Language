@@ -4,16 +4,8 @@
 __pycache__/
 .pytest_cache/
 /logs/
-/tmp/
 
 # File cục bộ, cache và cấu hình máy
-.gsd
-.gsd-worktrees/
-.gsd-backups/
-.gsd-id
-.mcp.json
-.bg-shell/
-.claude/settings.local.json
 .DS_Store
 Thumbs.db
 nul
@@ -49,27 +41,8 @@ vendor/
 *.log
 coverage/
 .cache/
-tmp/
-
-# Cấu hình cục bộ, không đưa lên kho
-/.claude/
-/.agents/
-/.serena/
-/skills-lock.json
-
-# File riêng của máy phát triển
-/.openclaw/
-.cursor/
-AGENTS.md
-SOUL.md
-USER.md
-MEMORY.md
-CLAUDE.md
-*.local.md
-AGENTS.local.md
 
 # Ở gốc chỉ công khai README.md
-/STATUS.md
 /docs/
 /*.md
 !/README.md
@@ -90,6 +63,5 @@ AGENTS.local.md
 # Không đưa lên kho
 /bench/
 /tests/oracle/
-/memory/
 /media/
 /tools/bench_all.sh

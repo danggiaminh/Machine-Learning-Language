@@ -307,7 +307,10 @@ impl<'a> Lowering<'a> {
                     &mut self.declared,
                     &mut self.calls,
                     &mut self.vocabs,
-                    &self.ranks,
+                    RankInfo {
+                        ranks: &self.ranks,
+                        typed_fields: &self.typed_fields,
+                    },
                 )?;
             }
             Stmt::AssignPair { targets, value, .. } => {
@@ -1046,6 +1049,14 @@ fn check_tok_values(
     Ok(())
 }
 
+/// Thông tin hạng mà một số op đọc khi hạ: bảng hạng ngữ nghĩa và tên các
+/// field đã khai kiểu.
+#[derive(Clone, Copy)]
+struct RankInfo<'a> {
+    ranks: &'a HashMap<String, SemRank>,
+    typed_fields: &'a HashSet<String>,
+}
+
 /// Phép gán `dest = ...`: op dạng hàm hoặc phép toán hai ngôi.
 fn lower_assign(
     target: &Expr,
@@ -1053,12 +1064,12 @@ fn lower_assign(
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
     vocabs: &mut IndexVocabs,
-    ranks: &HashMap<String, SemRank>,
+    info: RankInfo<'_>,
 ) -> Result<(), DriverFailure> {
     let dest = expr_name(target)?;
     if let ExprKind::Call { callee, args } = &value.kind {
         let callee_name = expr_name(callee)?;
-        return lower_call(&callee_name, dest, args, declared, calls, vocabs, ranks);
+        return lower_call(&callee_name, dest, args, declared, calls, vocabs, info);
     }
     lower_operator(dest, value, declared, calls)
 }
@@ -1072,7 +1083,7 @@ fn lower_call(
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
     vocabs: &mut IndexVocabs,
-    ranks: &HashMap<String, SemRank>,
+    info: RankInfo<'_>,
 ) -> Result<(), DriverFailure> {
     match callee_name {
         "cast" => lower_cast(dest, args, declared, calls),
@@ -1082,12 +1093,12 @@ fn lower_call(
         "mean" => lower_reduce(ReduceKind::Mean, callee_name, dest, args, declared, calls),
         "max" => lower_reduce(ReduceKind::Max, callee_name, dest, args, declared, calls),
         "argmax" => lower_argmax(dest, args, declared, calls),
-        "embedding" => lower_embedding(dest, args, declared, calls, vocabs),
-        "cross_entropy" => lower_cross_entropy(dest, args, declared, calls, vocabs),
+        "embedding" => lower_embedding(dest, args, declared, calls, vocabs, info.ranks),
+        "cross_entropy" => lower_cross_entropy(dest, args, declared, calls, vocabs, info.ranks),
         "masked_fill" => lower_masked_fill(dest, args, declared, calls),
         "rope" => lower_rope(dest, args, declared, calls),
         "dense_attention" => lower_dense_attention(dest, args, declared, calls),
-        "sample" => lower_sample(dest, args, declared, calls, ranks),
+        "sample" => lower_sample(dest, args, declared, calls, info),
         "copy" => lower_copy(dest, args, declared, calls),
         "paged_attention" => lower_paged_attention(dest, args, declared, calls),
         "scale" => lower_scalar(
@@ -1522,7 +1533,8 @@ fn lower_argmax(
 /// phải là tensor 0-D, 1-D hoặc 2-D khai báo i32 hoặc i64 (planner nhận idx
 /// elem {4, 8}), weight phải 2-D f32 `[V, D]`. idx 0-D (đích argmax) cho đích
 /// vector `[D]` lưu `[1, D]` ([`SemRank::Row`]); idx 1-D `[n]` (kể cả đích
-/// `sample(..., top_k=1)`) cho `[n, D]`; idx 2-D `[r, c]` cho `[r, c * D]`.
+/// `sample(..., top_k=1)` và vector lưu `[1, n]`, như chỉ số `topk` trên
+/// vector) cho `[n, D]`; idx 2-D `[r, c]` cho `[r, c * D]`.
 /// Đích đã khai báo phải là f32 2-D cùng
 /// shape đó (tam chốt kể cả ndim, nên đích scalar bị từ chối). `dest ==
 /// idx`/`dest == weight` được hạ xuống và bị chặn ở lowering bằng cùng chốt
@@ -1534,6 +1546,7 @@ fn lower_embedding(
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
     vocabs: &mut IndexVocabs,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     if args.len() != 2 {
         return Err(unsupported(format!(
@@ -1546,11 +1559,17 @@ fn lower_embedding(
     let it = declared
         .get(&idx_name)
         .ok_or_else(|| unknown_tensor(&idx_name))?;
-    let (idx_rows, idx_cols, idx_dtype, idx_ndim) = (it.rows, it.cols, it.dtype, it.ndim);
+    let (mut idx_rows, mut idx_cols, idx_dtype, mut idx_ndim) =
+        (it.rows, it.cols, it.dtype, it.ndim);
     if idx_dtype != DType::I32 && idx_dtype != DType::I64 {
         return Err(unsupported(format!(
             "embedding idx {idx_name} must be i32 or i64 (found {idx_dtype:?}; f32 idx is not an index tensor)"
         )));
+    }
+    // Vector `[n]` lưu `[1, n]` ([`SemRank::Row`]) là idx 1-D `[n]`; binding giữ
+    // `[1, n]`, dispatcher bỏ chiều hàng của idx.
+    if idx_ndim == 2 && ranks.get(&idx_name) == Some(&SemRank::Row) {
+        (idx_rows, idx_cols, idx_ndim) = (idx_cols, 1, 1);
     }
     // idx 1-D `[n]` là (n, 1): đích 2-D [n, D], không phẳng. idx 0-D (argmax,
     // field `i64[]`) cũng là (1, 1): đích lưu [1, D], ngữ nghĩa [D].
@@ -1640,6 +1659,7 @@ fn lower_cross_entropy(
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
     vocabs: &mut IndexVocabs,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     if args.len() != 2 {
         return Err(unsupported(format!(
@@ -1663,19 +1683,25 @@ fn lower_cross_entropy(
     let tt = declared
         .get(&target_name)
         .ok_or_else(|| unknown_tensor(&target_name))?;
-    if tt.dtype != DType::I64 || tt.ndim != 1 {
+    // Số phần tử của target 1-D: tensor 1-D, hoặc vector lưu `[1, n]`
+    // ([`SemRank::Row`]) hay `[n, 1]` ([`SemRank::Vector`]).
+    let elements = match ranks.get(&target_name) {
+        Some(SemRank::Row) => Some(tt.cols),
+        Some(SemRank::Vector) => Some(tt.rows),
+        _ => (tt.ndim == 1).then_some(tt.rows),
+    };
+    let Some(elements) = elements.filter(|_| tt.dtype == DType::I64) else {
         return Err(unsupported(format!(
             "cross_entropy target {target_name} must be a 1-D i64 tensor (found {} ndim {})",
             dtype_name(tt.dtype),
             tt.ndim
         )));
-    }
-    if tt.rows != rows {
+    };
+    if elements != rows {
         return Err(DriverFailure::new(
             codes::consts::U_0203,
             format!(
-                "cross_entropy target {target_name} has {} elements but logits {logits_name} has {rows} rows",
-                tt.rows
+                "cross_entropy target {target_name} has {elements} elements but logits {logits_name} has {rows} rows"
             ),
             false,
         ));
@@ -2063,15 +2089,16 @@ fn lower_dense_attention(
 /// (u64 thô). `top_k = 1` là greedy: prepare hạ thành argmax trên logits một
 /// hàng, đích i64 đúng `logits.shape[:-1]` như typeck: `[1]` cho logits `[1, C]`,
 /// vô hướng cho logits vector ([`SemRank::Row`]), `[1, 1]` cho embedding xếp
-/// chồng `[1, 1, D]`. Các `top_k` khác nhận i64 `[R, 1]` ndim 2. Đích đã khai
-/// báo phải là i64 đúng shape/ndim đó (khác -> U-0203). `dest == logits` luôn
-/// lệch dtype/shape ở tam chốt này -> U-0203.
+/// chồng `[1, 1, D]`. Riêng field khai kiểu một phần tử (`i64[]`, `i64[1]`,
+/// `i64[1, 1]`) nhận greedy giữ hạng đã khai, như typeck. Các `top_k` khác nhận
+/// i64 `[R, 1]` ndim 2. Đích đã khai báo phải là i64 đúng shape/ndim đó (khác ->
+/// U-0203). `dest == logits` luôn lệch dtype/shape ở tam chốt này -> U-0203.
 fn lower_sample(
     dest: String,
     args: &[Expr],
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
-    ranks: &HashMap<String, SemRank>,
+    info: RankInfo<'_>,
 ) -> Result<(), DriverFailure> {
     if args.len() != 4 {
         return Err(unsupported(format!(
@@ -2101,10 +2128,21 @@ fn lower_sample(
             "sample with top_k = 1 lowers to argmax, which needs logits {logits_name} with exactly one row (found {rows} rows)"
         )));
     }
-    let dest_ndim = match (top_k, ranks.get(&logits_name)) {
-        (1, Some(SemRank::Row | SemRank::Vector)) => 0,
-        (1, Some(SemRank::Stacked { .. })) => 2,
-        (1, None) => 1,
+    // Greedy vào field khai kiểu một phần tử giữ hạng đã khai, cả ở phiên bản mới
+    // ([`versions`]) của field đó.
+    let base = versions::base(&dest);
+    let typed_ndim = declared
+        .get(&*base)
+        .filter(|t| {
+            info.typed_fields.contains(&*base) && (t.dtype, t.rows, t.cols) == (DType::I64, 1, 1)
+        })
+        .map(|t| t.ndim);
+    let dest_ndim = match (top_k, info.ranks.get(&logits_name)) {
+        (1, rank) => typed_ndim.unwrap_or(match rank {
+            Some(SemRank::Row | SemRank::Vector) => 0,
+            Some(SemRank::Stacked { .. }) => 2,
+            None => 1,
+        }),
         _ => 2,
     };
     if let Some(existing) = declared.get(&dest) {

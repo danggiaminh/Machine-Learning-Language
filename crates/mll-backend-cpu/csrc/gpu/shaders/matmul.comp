@@ -18,9 +18,20 @@
 // cộng bội 32, hoặc k. row_begin là bội 12. accumulate = 1 cộng tiếp vào C. Bên gọi bảo đảm
 // ceil(m/12)*12*4*kq, k*ceil(n/32)*32, m*n < 2^31 nên chỉ số 32 bit không tràn.
 //
-// Sửa file này thì sinh lại header (chạy trong thư mục này):
-//   glslangValidator -V matmul.comp --vn mll_matmul_spv -o matmul_spv.h
+// Hai bản SPIR-V từ file này: matmul_spv.h giữ số dưới chuẩn như CPU (DenormPreserve, cần
+// shaderDenormPreserveFloat32), matmul_ftz_spv.h cho thiết bị không có (driver có thể đưa số dưới
+// chuẩn về 0). vk_matmul.c chọn bản theo thiết bị.
+//
+// Sửa file này thì sinh lại cả hai header (chạy trong thư mục này):
+//   glslangValidator -V matmul.comp -DMLL_DENORM_PRESERVE --vn mll_matmul_spv -o matmul_spv.h
+//   glslangValidator -V matmul.comp --vn mll_matmul_ftz_spv -o matmul_ftz_spv.h
 #version 450
+
+#ifdef MLL_DENORM_PRESERVE
+// Execution mode DenormPreserve (4459) cho float 32 bit, capability DenormPreserve (4464).
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+#endif
 
 layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
 

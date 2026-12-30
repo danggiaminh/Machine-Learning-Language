@@ -7,7 +7,9 @@
  *
  * mll_vk_ctx_init: tạo instance, chọn GPU thật (rời, tích hợp, ảo; không nhận thiết bị loại CPU
  * như llvmpipe), tạo device, queue, pipeline. Hỏng: MLL_E_INTERNAL, err ghi giai đoạn và
- * VkResult, ctx không dùng được và mọi thứ đã tạo được hủy.
+ * VkResult, ctx không dùng được và mọi thứ đã tạo được hủy. Thiết bị có
+ * VK_KHR_shader_float_controls và shaderDenormPreserveFloat32 thì shader giữ số dưới chuẩn như
+ * CPU; không thì driver có thể đưa chúng về 0.
  *
  * mll_vk_matmul: out = a @ b. Kiểm tham số đúng như mll_matmul (mll_matmul_check_2d_f32_internal),
  * trả đúng mã lỗi của nó, không ghi out trên đường lỗi. MLL_E_UNSUPPORTED (err->stage = 0): ca
