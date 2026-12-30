@@ -1567,7 +1567,7 @@ fn thread_pool_runner_without_binary_unaffected() {
     let tensors = [
         TensorSpec::new("a", 16, 0, 1),
         TensorSpec::new("w", 16, 0, 1),
-        TensorSpec::new("out", 16, 1, 1),
+        TensorSpec::new("out", 16, 0, 1),
     ];
     let mm = MatmulCallSpec {
         id: "mm".to_string(),

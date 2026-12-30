@@ -153,6 +153,8 @@ pub mod consts {
 
     // Bất biến nội bộ của compiler: họ ICE-05xx.
     pub const ICE_0501: Code = reg(Prefix::Ice, 501);
+    // Lỗi nội bộ của driver không có mã riêng (`DriverFailure::unregistered`).
+    pub const ICE_0502: Code = reg(Prefix::Ice, 502);
     pub const ICE_0510: Code = reg(Prefix::Ice, 510);
     pub const ICE_0511: Code = reg(Prefix::Ice, 511);
     pub const ICE_0512: Code = reg(Prefix::Ice, 512);
@@ -216,7 +218,7 @@ pub const REGISTERED: &[Registered] = &[
     r(
         consts::U_0206,
         Phase::Compile,
-        "invalid memory, enum or optimizer declaration or configuration block, or a name or field declared more than once",
+        "invalid memory, enum or optimizer declaration or configuration block, an invalid `save_checkpoint` option, or a name or field declared more than once",
     ),
     r(
         consts::U_0301,
@@ -246,7 +248,7 @@ pub const REGISTERED: &[Registered] = &[
     r(
         consts::D_0401,
         Phase::Runtime,
-        "data sample longer than declared bound (no silent truncation)",
+        "runtime data outside its declared bounds: a prompt or tok file that is missing, too short or longer than declared (never truncated), data dimensions that disagree with the declaration, an index, token or scalar out of range, or an invalid KV page table",
     ),
     r(
         consts::D_0402,
@@ -406,7 +408,7 @@ pub const REGISTERED: &[Registered] = &[
     r(
         consts::N_0042,
         Phase::Compile,
-        "forward op has no backward kernel yet (autodiff UnsupportedForwardForBackward)",
+        "no backward for this loss: an op on the path to it has no backward kernel yet, or the loss is not computed by a differentiable op",
     ),
     r(
         consts::N_0043,
@@ -487,6 +489,11 @@ pub const REGISTERED: &[Registered] = &[
         consts::ICE_0501,
         Phase::Compile,
         "verifier found two simultaneously live tensors sharing bytes",
+    ),
+    r(
+        consts::ICE_0502,
+        Phase::Compile,
+        "internal driver error without a more specific code",
     ),
     r(
         consts::ICE_0510,

@@ -1,8 +1,8 @@
 //! Type checker cho mll.
 //!
-//! Phạm vi đợt này là lớp kiểu tối thiểu có trong AST hiện tại: `TensorType`
-//! gồm dtype và shape tĩnh; kiểm tra các phép số học hai ngôi, `Neg`, các
-//! literal vô hướng và các chữ ký op `embedding`/`cast`/`sum`.
+//! Lớp kiểu trên AST: `TensorType` gồm dtype và shape tĩnh; kiểm các phép số
+//! học hai ngôi, `@`, `Neg`, literal vô hướng, chữ ký mọi op gọi trong biểu
+//! thức (`infer_call`) và các lời gọi câu lệnh (`check_statement_call`).
 //!
 //! Quy tắc cốt lõi:
 //! - Không ép kiểu ngầm. Hai toán hạng cùng vai của một op số học tensor phải
@@ -220,8 +220,8 @@ pub enum TypeErrorKind {
     CheckpointListName {
         name: Option<String>,
     },
-    /// Đối số có tên của `save_checkpoint` sai: tên lạ, lặp lại, hay giá trị không phải
-    /// số bước (U-0206).
+    /// Đối số có tên của `save_checkpoint` sai (tên lạ, lặp lại, giá trị không
+    /// phải số bước), hoặc `load_checkpoint` nhận đối số có tên (U-0206).
     CheckpointOption {
         message: String,
     },
@@ -1462,7 +1462,7 @@ fn check_statement_call(
                 Err(TypeError::unsupported(span, "backward", loss.dtype))
             }
         }),
-        "save_checkpoint" | "load_checkpoint" => check_checkpoint_call(env, span, args),
+        "save_checkpoint" | "load_checkpoint" => check_checkpoint_call(env, span, name, args),
         "paged_kv_write" => expect_arity(span, args, 7).and_then(|()| {
             let k = infer_expr(env, &args[0])?;
             let v = infer_expr(env, &args[1])?;
@@ -1484,8 +1484,10 @@ fn check_statement_call(
 /// nhất một đối số (đường dẫn, driver kiểm literal chuỗi); mỗi đối số sau đó
 /// là tên tensor có trong môi trường (không có: `UnknownName`), không trùng
 /// tên trước trong danh sách, không phải dạng khác (`CheckpointListName`).
-/// Cả ba lỗi là U-0205, span của đối số. Đối số có tên: xem [`check_checkpoint_option`].
-fn check_checkpoint_call(env: &TypeEnv, span: Span, args: &[Expr]) -> TypeResult<()> {
+/// Cả ba lỗi là U-0205, span của đối số. Chỉ `save_checkpoint` nhận đối số có
+/// tên; `load_checkpoint` từ chối mọi `Named` với `CheckpointOption` (U-0206).
+/// Đối số có tên của `save_checkpoint`: xem [`check_checkpoint_option`].
+fn check_checkpoint_call(env: &TypeEnv, span: Span, callee: &str, args: &[Expr]) -> TypeResult<()> {
     if args.is_empty() {
         return expect_arity(span, args, 1);
     }
@@ -1493,6 +1495,17 @@ fn check_checkpoint_call(env: &TypeEnv, span: Span, args: &[Expr]) -> TypeResult
     let mut has_every = false;
     for arg in &args[1..] {
         if let ExprKind::Named { name, value } = &arg.kind {
+            if callee != "save_checkpoint" {
+                return Err(TypeError {
+                    kind: TypeErrorKind::CheckpointOption {
+                        message: format!(
+                            "{callee} has no option `{}`; only `save_checkpoint` supports `every: N`, the number of training steps between two saves",
+                            name.name
+                        ),
+                    },
+                    span: arg.span,
+                });
+            }
             check_checkpoint_option(name, value, has_every).map_err(|message| TypeError {
                 kind: TypeErrorKind::CheckpointOption { message },
                 span: arg.span,

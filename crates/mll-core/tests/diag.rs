@@ -306,10 +306,10 @@ fn registered_has_all_spec_codes_distinct() {
     // (N-0041, N-0042, X-0241, X-0242) = 60 hàng; +2 mã dữ liệu
     // (D-0405 tok, D-0406 checkpoint) = 62 hàng; +U-0206 khai báo cấu hình = 63;
     // +U-0102 cú pháp, +N-0043 chưa hạ được = 65; +D-0407 file chương trình, báo cáo = 66;
-    // +N-0044 lane gpu = 67.
-    assert_eq!(REGISTERED.len(), 67);
+    // +N-0044 lane gpu = 67; +ICE-0502 lỗi nội bộ driver = 68.
+    assert_eq!(REGISTERED.len(), 68);
     let texts: HashSet<String> = REGISTERED.iter().map(|r| r.code.to_string()).collect();
-    assert_eq!(texts.len(), 67, "mã trùng trong REGISTERED");
+    assert_eq!(texts.len(), 68, "mã trùng trong REGISTERED");
     for (prefix, number) in SIXTEEN_REGISTERED {
         let code = Code::new(prefix, number).expect("số hiệu trong 0..=9999");
         assert!(
@@ -329,6 +329,7 @@ fn registered_has_all_spec_codes_distinct() {
         (codes::U_0102, Phase::Compile),
         (codes::X_0241, Phase::Runtime),
         (codes::X_0242, Phase::Runtime),
+        (codes::ICE_0502, Phase::Compile),
     ] {
         let entry = lookup(code).unwrap_or_else(|| panic!("{code} phải có trong REGISTERED"));
         assert_eq!(entry.phase, phase, "{code}: phase");
@@ -376,6 +377,7 @@ fn codes_constants_render_as_display_text() {
         (codes::R_0116, "R-0116"),
         (codes::X_0213, "X-0213"),
         (codes::X_0214, "X-0214"),
+        (codes::ICE_0502, "ICE-0502"),
         (codes::ICE_0510, "ICE-0510"),
         (codes::ICE_0511, "ICE-0511"),
         (codes::ICE_0512, "ICE-0512"),
@@ -452,4 +454,21 @@ fn prefix_responsibility_matches_d16() {
     assert_eq!(Prefix::N.responsibility(), Responsibility::Unsupported);
     assert_eq!(Prefix::X.responsibility(), Responsibility::Compiler);
     assert_eq!(Prefix::Ice.responsibility(), Responsibility::Compiler);
+}
+
+#[test]
+fn ice0502_is_internal_driver_error_and_n0032_keeps_memory_meaning() {
+    let ice = lookup(codes::ICE_0502).expect("ICE-0502 phải có trong REGISTERED");
+    assert_eq!(ice.phase, Phase::Compile, "ICE-0502: phase");
+    assert!(
+        ice.meaning.contains("internal driver error"),
+        "ICE-0502: meaning = {:?}",
+        ice.meaning
+    );
+    let n32 = lookup(codes::N_0032).expect("N-0032 phải có trong REGISTERED");
+    assert!(
+        n32.meaning.contains("memory feature"),
+        "N-0032: meaning = {:?}",
+        n32.meaning
+    );
 }

@@ -1,13 +1,14 @@
 //! Kiểm tài nguyên thật lúc mở session.
 //!
-//! Phát các mã R-0111/R-0112/N-0040. Kiểm này là
+//! Phát các mã R-0110/R-0111/R-0112/N-0040. Kiểm này là
 //! việc riêng với budget lúc biên dịch: chỉ chạy khi mở session, sau
 //! init backend. Trait `MemoryQuery` do backend cài đặt;
 //! core chỉ định nghĩa hợp đồng và luật so sánh tại đây.
 //!
 //! Luật đã chốt được thực thi ở đây:
 //!
-//! - `query_memory()` được gọi đúng một lần cho mỗi lần `check_resources`.
+//! - `query_memory()` được gọi đúng một lần khi tổng kế hoạch hợp lệ; lỗi
+//!   tổng/cấu hình trả trước khi chạm backend.
 //! - Backend không có phân mảnh mức thiết bị báo khối liền lớn nhất là
 //!   `None`; core coi bằng tổng bộ nhớ trống.
 //! - Tổng đem so là mọi khối của kế hoạch cộng `fixed_overhead_bytes`; pool
@@ -76,9 +77,10 @@ pub enum ResourceErrorKind {
     },
     /// Lỗi đọc số liệu (đã tách R-0111/N-0040 ở `QueryError`).
     Query(QueryError),
-    /// Cấu hình/tổng kế hoạch không hợp lệ trước khi chạm backend.
+    /// Cấu hình/tổng kế hoạch không hợp lệ trước khi chạm backend (R-0110 theo
+    /// `BudgetError::code_number`).
     Budget(BudgetError),
-    /// Cộng overhead tràn số.
+    /// Cộng overhead tràn số (R-0110, cùng nhánh tổng tràn).
     TotalOverflow { field: &'static str },
 }
 
@@ -88,8 +90,9 @@ pub struct ResourceError {
 }
 
 impl ResourceError {
-    /// Chỉ ba đường đã có mã mới trả Some; lỗi cấu hình chưa có mã
-    /// riêng nên trả None, không mượn mã gần nghĩa.
+    /// `Budget` giao mã cho `BudgetError::code_number` (vượt/tràn tổng là
+    /// R-0110, cấu hình/alignment là None); `TotalOverflow` của phần cộng
+    /// overhead cũng là tràn tổng nên mang R-0110.
     pub fn code_number(&self) -> Option<u16> {
         match &self.kind {
             ResourceErrorKind::InsufficientTotal { .. } => {
@@ -104,7 +107,8 @@ impl ResourceError {
             ResourceErrorKind::Query(QueryError::Unavailable { .. }) => {
                 Some(crate::codes::consts::N_0040.number())
             }
-            _ => None,
+            ResourceErrorKind::Budget(e) => e.code_number(),
+            ResourceErrorKind::TotalOverflow { .. } => Some(crate::codes::consts::R_0110.number()),
         }
     }
 
@@ -199,14 +203,15 @@ fn largest_block(blocks: &RegionBlocks) -> u64 {
     .unwrap_or(0)
 }
 
-/// Kiểm tài nguyên thật một lần: query đúng một lần, so tổng rồi so khối liền.
+/// Kiểm tài nguyên thật một lần: kiểm tổng kế hoạch trước khi chạm backend,
+/// rồi query đúng một lần khi tổng hợp lệ, so tổng rồi so khối liền.
 pub fn check_resources(
     backend: &dyn MemoryQuery,
     blocks: &RegionBlocks,
     fixed_overhead_bytes: u64,
 ) -> Result<(), ResourceError> {
-    let memory = backend.query_memory()?;
     let planned_total = blocks.total().map_err(ResourceError::from)?;
+    let memory = backend.query_memory()?;
     let needed_total = planned_total
         .checked_add(fixed_overhead_bytes)
         .ok_or(ResourceError {

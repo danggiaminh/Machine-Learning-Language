@@ -12,10 +12,11 @@
 //!   - nbytes `u64` LE, phải bằng tích shape × `DType::size_bytes`
 //!   - data thô đúng nbytes
 //!
-//! File kết thúc đúng sau tensor cuối: còn byte dư là lỗi. Tên tensor trong
-//! một `write_checkpoint` phải không rỗng và không trùng; phía đọc cũng
-//! kiểm các bất biến trên trừ tính duy nhất (tên trùng do file ngoài tự
-//! chế được giữ nguyên thứ tự, `load_matching` lấy khớp đầu tiên).
+//! File kết thúc đúng sau tensor cuối: còn byte dư là lỗi. Tên tensor phải
+//! không rỗng và không trùng ở cả hai phía: `write_checkpoint` từ chối tên
+//! trùng khi ghi, còn `read_checkpoint` từ chối file có tên trùng bằng
+//! [`CheckpointErrorKind::DuplicateName`] (nên `load_matching` cũng không
+//! bao giờ nhận file trùng tên).
 //!
 //! Mọi lỗi mang mã `D-0406` (đăng ký trong [`crate::codes`], tách khỏi
 //! `D-0405` của tok nhưng cùng họ D-04xx): nguyên nhân cụ thể ở
@@ -523,8 +524,10 @@ pub fn write_checkpoint(path: &Path, tensors: &[CheckpointTensor]) -> Result<(),
 }
 
 /// Ghi `tensors` ra `path` **nguyên tử**: validate mọi tensor trước, ghi thẳng từng
-/// tensor vào file tạm cùng thư mục (tên file đích cộng `.tmp<pid>`), rồi `rename`
-/// đè lên đích. Lỗi giữa chừng dọn file tạm và để file đích cũ nguyên vẹn. Đích là
+/// tensor vào file tạm cùng thư mục (tên file đích cộng `.tmp<pid>`; nếu tên đó đã
+/// tồn tại thì thử thêm hậu tố `.1`, `.2`… thay vì đụng vào nó), rồi `rename`
+/// đè lên đích. File tạm luôn được tạo bằng `create_new` nên không đi theo symlink
+/// đặt sẵn. Lỗi giữa chừng dọn file tạm và để file đích cũ nguyên vẹn. Đích là
 /// symlink thì ghi vào file nó trỏ tới; ghi đè giữ quyền (mode) của file cũ.
 pub fn write_checkpoint_views(
     path: &Path,
@@ -548,24 +551,54 @@ pub fn write_checkpoint_views(
 
     // Ghi nguyên tử qua file tạm cùng thư mục rồi rename thay thế.
     let target = resolve_links(path)?;
-    let tmp_path = tmp_sibling_path(&target)?;
-    if let Err(e) = write_replacement(&tmp_path, &target, tensor_count, tensors) {
+    let (tmp_path, file) = create_temp_sibling(path, &target)?;
+    if let Err(e) = write_replacement(&tmp_path, file, &target, tensor_count, tensors) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(CheckpointError::io(path, e));
     }
     Ok(())
 }
 
-/// Ghi checkpoint ra `tmp` với quyền của `target` (nếu đã có), rồi đổi tên thành
-/// `target`. Quyền đặt trước khi ghi nên nội dung không lúc nào mở rộng hơn file cũ.
+/// Tạo file tạm cùng thư mục với `target` bằng `create_new` (`O_CREAT|O_EXCL`):
+/// không mở theo symlink đặt sẵn và không ghi đè file tạm cũ. Tên dự phòng
+/// `.tmp<pid>.<n>` được thử lần lượt nếu tên trước đã tồn tại.
+fn create_temp_sibling(
+    path: &Path,
+    target: &Path,
+) -> Result<(std::path::PathBuf, std::fs::File), CheckpointError> {
+    const MAX_ATTEMPTS: u32 = 1024;
+    for attempt in 0..MAX_ATTEMPTS {
+        let tmp_path = tmp_sibling_path(target, attempt)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CheckpointError::io(path, e)),
+        }
+    }
+    Err(CheckpointError::io(
+        path,
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "cannot create unique temporary checkpoint file",
+        ),
+    ))
+}
+
+/// Ghi checkpoint ra `tmp` (đã mở an toàn bằng [`create_temp_sibling`]) với
+/// quyền của `target` (nếu đã có), rồi đổi tên thành `target`. Quyền đặt trước
+/// khi ghi nên nội dung không lúc nào mở rộng hơn file cũ.
 fn write_replacement(
     tmp: &Path,
+    file: std::fs::File,
     target: &Path,
     tensor_count: u32,
     tensors: &[CheckpointView<'_>],
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-    let file = std::fs::File::create(tmp)?;
     if let Ok(old) = std::fs::metadata(target) {
         file.set_permissions(old.permissions())?;
     }
@@ -619,25 +652,38 @@ fn resolve_links(path: &Path) -> Result<std::path::PathBuf, CheckpointError> {
     ))
 }
 
-/// Kiểm trước rằng [`write_checkpoint`] ghi được ra `path`: tạo rồi xoá đúng
-/// file tạm mà nó sẽ dùng, không đụng file đích. Không bắt được lỗi chỉ có lúc
-/// ghi thật, như hết chỗ trên đĩa.
+/// Kiểm trước rằng [`write_checkpoint`] ghi được ra `path`: tạo an toàn rồi xoá
+/// một file tạm cùng thư mục, không đụng file đích hay symlink đã có. Không bắt
+/// được lỗi chỉ có lúc ghi thật, như hết chỗ trên đĩa.
 pub fn check_checkpoint_path(path: &Path) -> Result<(), CheckpointError> {
-    let tmp_path = tmp_sibling_path(&resolve_links(path)?)?;
+    let target = resolve_links(path)?;
     if path.is_dir() {
         return Err(CheckpointError::io(
             path,
             std::io::Error::from(std::io::ErrorKind::IsADirectory),
         ));
     }
-    std::fs::File::create(&tmp_path)
-        .and_then(|_| std::fs::remove_file(&tmp_path))
-        .map_err(|e| CheckpointError::io(path, e))
+    // Đường kết thúc bằng `/` hay `/.` chỉ một thư mục. Tên file tạm lại bỏ đuôi đó
+    // nên tạo được, còn lúc ghi thật thì `rename` mới chối, sau khi đã train.
+    let bytes = target.as_os_str().as_encoded_bytes();
+    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+        return Err(CheckpointError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "checkpoint path ends with `/` or `/.`, which names a directory, not a file",
+            ),
+        ));
+    }
+    let (tmp_path, file) = create_temp_sibling(path, &target)?;
+    drop(file);
+    std::fs::remove_file(&tmp_path).map_err(|e| CheckpointError::io(path, e))
 }
 
-/// Tên file tạm: tên file đích cộng `.tmp<pid>`, cùng thư mục với đích để
-/// `rename` là thay thế nguyên tử trên cùng filesystem.
-fn tmp_sibling_path(path: &Path) -> Result<std::path::PathBuf, CheckpointError> {
+/// Tên file tạm: tên file đích cộng `.tmp<pid>`, hoặc `.tmp<pid>.<attempt>`
+/// khi cần tên dự phòng; cùng thư mục với đích để `rename` là thay thế nguyên
+/// tử trên cùng filesystem.
+fn tmp_sibling_path(path: &Path, attempt: u32) -> Result<std::path::PathBuf, CheckpointError> {
     let file_name = path.file_name().ok_or_else(|| {
         CheckpointError::io(
             path,
@@ -648,7 +694,11 @@ fn tmp_sibling_path(path: &Path) -> Result<std::path::PathBuf, CheckpointError> 
         )
     })?;
     let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(format!(".tmp{}", std::process::id()));
+    if attempt == 0 {
+        tmp_name.push(format!(".tmp{}", std::process::id()));
+    } else {
+        tmp_name.push(format!(".tmp{}.{}", std::process::id(), attempt));
+    }
     Ok(path.with_file_name(tmp_name))
 }
 

@@ -7,7 +7,7 @@
 //! được nhận. Tensor trong test đều
 //! nhỏ.
 
-use mll_core::ast::{BinOp, Expr, ExprKind, Ident};
+use mll_core::ast::{BinOp, Expr, ExprKind, Ident, InferDecl, Item, Program, Stmt};
 use mll_core::diag::{Phase, Responsibility, lookup};
 use mll_core::dtype::DType;
 use mll_core::lexer::Span;
@@ -1519,6 +1519,56 @@ fn ckpt_name_list_unknown_name_is_u0205() {
         assert!(is_unknown_name(&err, "zz"), "{err:?}");
         assert_eq!(code_of(&err), "U-0205", "{err:?}");
     }
+}
+
+#[test]
+fn ckpt_load_named_option_is_rejected_direct_ast() {
+    // Parser nguồn hiện chỉ sinh `ExprKind::Named` cho save_checkpoint, nên
+    // dựng AST trực tiếp để khóa hợp đồng typeck: load_checkpoint không
+    // nhận đối số có tên nào (kể cả `every`), U-0206; save_checkpoint cùng
+    // cấu trúc thì sạch.
+    let checkpoint_ast = |callee: &str, option: &str| {
+        let call = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(nm(callee)),
+                args: vec![
+                    ex(ExprKind::Str("p.ckpt".to_string())),
+                    ex(ExprKind::Named {
+                        name: Ident {
+                            name: option.to_string(),
+                            span: Z,
+                        },
+                        value: Box::new(ex(ExprKind::Int(5))),
+                    }),
+                ],
+            },
+            span: Z,
+        };
+        Program {
+            items: vec![Item::Infer(InferDecl {
+                model: Ident {
+                    name: "M".to_string(),
+                    span: Z,
+                },
+                body: vec![Stmt::Expr(call)],
+                span: Z,
+            })],
+        }
+    };
+    for option in ["every", "other"] {
+        let errors = check_program(&checkpoint_ast("load_checkpoint", option));
+        assert_eq!(errors.len(), 1, "{option}: {errors:?}");
+        assert_eq!(code_of(&errors[0]), "U-0206", "{option}: {errors:?}");
+        assert!(
+            matches!(errors[0].kind, TypeErrorKind::CheckpointOption { .. }),
+            "{option}: {errors:?}"
+        );
+    }
+    let errors = check_program(&checkpoint_ast("save_checkpoint", "every"));
+    assert!(
+        errors.is_empty(),
+        "save_checkpoint every phải sạch: {errors:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

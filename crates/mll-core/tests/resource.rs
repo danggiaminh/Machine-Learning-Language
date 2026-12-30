@@ -160,7 +160,8 @@ fn cpu_default_overhead_is_131072_kib() {
 #[test]
 fn overhead_overflow_is_structured_not_wrap() {
     // total() vừa (u64::MAX-10) nhưng cộng overhead 1000 tràn -> đúng nhánh
-    // TotalOverflow ở resource, không phải Budget từ total().
+    // TotalOverflow ở resource (mang R-0110 như tràn tổng), không phải Budget
+    // từ total().
     let backend = FakeBackend::ok(u64::MAX, Some(u64::MAX));
     let only_weights = RegionBlocks {
         weights_bytes: u64::MAX - 10,
@@ -177,8 +178,31 @@ fn overhead_overflow_is_structured_not_wrap() {
         ),
         "phải đúng nhánh cộng overhead: {err:?}"
     );
-    assert_eq!(err.code_number(), None);
+    assert_eq!(err.code_number(), Some(110));
     assert_eq!(backend.calls.get(), 1);
+}
+
+#[test]
+fn blocks_total_overflow_is_r0110_before_querying_backend() {
+    let backend = FakeBackend::ok(u64::MAX, Some(u64::MAX));
+    let overflow_blocks = RegionBlocks {
+        weights_bytes: u64::MAX,
+        grads_bytes: 1,
+        ..Default::default()
+    };
+    let err = check_resources(&backend, &overflow_blocks, 0)
+        .expect_err("tổng kế hoạch tràn phải lỗi trước backend");
+    assert!(
+        matches!(
+            &err.kind,
+            ResourceErrorKind::Budget(mll_core::plan::budget::BudgetError {
+                kind: mll_core::plan::budget::BudgetErrorKind::TotalOverflow { .. }
+            })
+        ),
+        "phải là Budget(TotalOverflow): {err:?}"
+    );
+    assert_eq!(err.code_number(), Some(110));
+    assert_eq!(backend.calls.get(), 0, "không được chạm backend");
 }
 
 #[test]

@@ -614,7 +614,7 @@ fn expected_tensors(
         let r = first_read.get(name).copied().unwrap_or(usize::MAX);
         first_write.get(name).is_some_and(|&w| w < r)
     };
-    checkpoint_expected(selected, &prepared.shapes)
+    checkpoint_expected(selected, &prepared.shapes, &prepared.row_vectors)
         .into_iter()
         .filter_map(|(name, dtype, shape)| {
             let shown = versions::display(&name).into_owned();
@@ -744,7 +744,7 @@ fn report_head(prepared: &PreparedPlan, loaded_tensors: Option<usize>) -> String
         report.push_str(if prepared.driver_filled_inputs().is_empty() {
             "input sample: none (every input has an initial or loaded value)\n"
         } else {
-            "input sample: driver-filled deterministic pattern (loader tok pending)\n"
+            "input sample: driver-filled deterministic pattern\n"
         });
     } else {
         for load in &prepared.tok_loads {
@@ -1628,8 +1628,13 @@ fn save_checkpoint(
             &all
         }
     };
-    let mut tensors =
-        checkpoint_tensors_from_arena(selected, &prepared.shapes, &prepared.plan, arena)?;
+    let mut tensors = checkpoint_tensors_from_arena(
+        selected,
+        &prepared.shapes,
+        &prepared.row_vectors,
+        &prepared.plan,
+        arena,
+    )?;
     tensors.extend(optimizer_state);
     let count = tensors.len();
     write_checkpoint_views(&save.resolved, &tensors)

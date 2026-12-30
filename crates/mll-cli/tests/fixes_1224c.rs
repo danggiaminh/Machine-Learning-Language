@@ -19,8 +19,7 @@ type Outcome = (i32, String, String);
 /// Khối memory của chương trình paged.
 const MEMORY: &str = "    memory: InferMemory {\n        budget: 1 GiB\n        paged_budget: 64 MiB\n        max_sequences: 4\n    }\n";
 
-const HEADER_DRIVER: &str =
-    "input sample: driver-filled deterministic pattern (loader tok pending)";
+const HEADER_DRIVER: &str = "input sample: driver-filled deterministic pattern";
 const HEADER_NONE: &str = "input sample: none (every input has an initial or loaded value)";
 
 /// Logits hằng của chương trình decode (argmax duy nhất ở chỉ số 6).

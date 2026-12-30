@@ -11,6 +11,18 @@ if [[ -z "${MLL_BUILD_DIR:-}" ]]; then
     exit 2
 fi
 
+# Canonicalize so '.', '..' and symlinks cannot smuggle an in-repo build dir
+# past later PASS/FAIL reporting (it must be outside the repo).
+REPO_ABS="$(realpath -m -- "$PWD")"
+BUILD_ABS="$(realpath -m -- "$MLL_BUILD_DIR")"
+case "$BUILD_ABS/" in
+    "$REPO_ABS"|"$REPO_ABS"/*)
+        echo "test_all: error: MLL_BUILD_DIR=$MLL_BUILD_DIR resolves inside the repo ($BUILD_ABS); it must be outside the repo" >&2
+        exit 2
+        ;;
+esac
+MLL_BUILD_DIR="$BUILD_ABS"
+
 MLL_JOBS="${MLL_JOBS:-2}"
 export MLL_BUILD_DIR
 export CARGO_TARGET_DIR="$MLL_BUILD_DIR/cargo"
@@ -22,7 +34,7 @@ mkdir -p "$LOG_DIR"
 # The floor is the measured count of the current tree; raise it when tests are
 # added, lower it only with a recorded reason along with the deletion. Suites
 # with harness = false print no `test result:` line and are outside this count.
-CARGO_TEST_FLOOR=2013
+CARGO_TEST_FLOOR=2062
 
 cargo_rc=0
 # --no-fail-fast: a failing test binary must not hide the binaries after it.

@@ -354,10 +354,17 @@ pub fn expr_region(env: &RegionEnv, expr: &Expr) -> Region {
             expr_region(env, inner)
         }
         // Literal không có vùng sống: trung tính với phép gán (không cần keep).
-        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {
-            Region::Session
-        }
+        _ if is_literal(expr) => Region::Session,
         _ => Region::Step,
+    }
+}
+
+/// Literal, kể cả literal bị đảo dấu (`-1.0` là `Neg` của `1.0`).
+fn is_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => true,
+        ExprKind::Neg(inner) => is_literal(inner),
+        _ => false,
     }
 }
 
@@ -572,15 +579,11 @@ fn check_assign_mode_inner(
     // Ghi biến session người dùng ở after update từ nguồn có vùng sống
     // thấp hơn chỉ qua keep — kiểm tại tầng lệnh; literal và nguồn
     // cùng Session không thoát vùng nên không đòi keep.
-    let source_is_literal = matches!(
-        value.kind,
-        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_)
-    );
     if phase == AccessPhase::AfterUpdate
         && mode == AccessKind::Write
         && root_cell(env, target).map(|c| c.kind) == Some(CellKind::UserSession)
         && !is_keep(value)
-        && !source_is_literal
+        && !is_literal(value)
         && expr_region(env, value) < Region::Session
     {
         errors.push(RegionError {
@@ -754,14 +757,8 @@ fn scan_stmts(env: &RegionEnv, phase: AccessPhase, stmts: &[Stmt], errors: &mut 
                             .region_of(&field.name.name)
                             .map(|target| target > expr_region(env, value))
                             .unwrap_or(false)
-                        && !matches!(
-                            value.kind,
-                            ExprKind::Int(_)
-                                | ExprKind::Float(_)
-                                | ExprKind::Bool(_)
-                                | ExprKind::Str(_)
-                                | ExprKind::StructLit { .. }
-                        );
+                        && !is_literal(value)
+                        && !matches!(value.kind, ExprKind::StructLit { .. });
                     if is_storing {
                         let target = Expr {
                             kind: ExprKind::Name(field.name.name.clone()),
@@ -827,7 +824,12 @@ fn scan_stmts(env: &RegionEnv, phase: AccessPhase, stmts: &[Stmt], errors: &mut 
                 scan_stmts(&inner, phase, body, errors);
             }
             Stmt::After { body, .. } => {
-                scan_stmts(env, AccessPhase::AfterUpdate, body, errors);
+                // `infer` không có bước cập nhật: `after` trong đó không nới luật.
+                let phase = match phase {
+                    AccessPhase::Infer => AccessPhase::Infer,
+                    AccessPhase::TrainBody | AccessPhase::AfterUpdate => AccessPhase::AfterUpdate,
+                };
+                scan_stmts(env, phase, body, errors);
             }
             Stmt::Port { .. } => check_port_bounds(stmt, errors),
         }
@@ -836,8 +838,11 @@ fn scan_stmts(env: &RegionEnv, phase: AccessPhase, stmts: &[Stmt], errors: &mut 
 
 fn has_can_fail_true(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|stmt| match stmt {
+        // can_fail là field cấu hình không kiểu; field có kiểu là tensor,
+        // không phải khai báo can_fail (xem `typed_field_cell`).
         Stmt::Field(field) => {
-            field.name.name == "can_fail"
+            field.ty.is_none()
+                && field.name.name == "can_fail"
                 && matches!(
                     field.value.as_ref().map(|v| &v.kind),
                     Some(ExprKind::Bool(true))

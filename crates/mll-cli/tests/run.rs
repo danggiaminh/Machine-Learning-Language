@@ -616,6 +616,23 @@ fn run_compare_bool_operand_rejected() {
 }
 
 #[test]
+fn run_compare_unsupported_operator_message_lists_comparisons() {
+    // `!=` chưa hạ nhưng `==`/`<` thì có: thông điệp N-0043 phải nêu đúng
+    // các toán tử được hạ, không chỉ `+ - * / @` (F6).
+    let program = "train TinyLM on Corpus {\n    can_fail: true\n    a: f32[2, 2]\n    b: f32[2, 2]\n    y = a != b\n}\n";
+    let (code, stdout, stderr) = run_case(&["run"], Some(program));
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(
+        stderr.contains(
+            "only `name = a <op> b` assignments with `+`, `-`, `*`, `/`, `@` and comparisons `==`, `<` are lowered"
+        ),
+        "{stderr:?}"
+    );
+    assert_release_order(&stderr);
+}
+
+#[test]
 fn run_cast_f32_to_bf16_executes() {
     let program = "train TinyLM on Corpus {\n    can_fail: true\n    a: f32[2, 2]\n    y = cast(a, bf16)\n}\n";
     let (code, stdout, stderr) = run_case(&["run"], Some(program));
@@ -3683,7 +3700,7 @@ dataset Unused {\n    source: \"n61_never_read.tok\"\n    format: \"txt\"\n    i
     let (code, stdout, stderr) = run_case(&["run"], Some(program));
     assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
     assert!(
-        stdout.contains("input sample: driver-filled deterministic pattern (loader tok pending)"),
+        stdout.contains("input sample: driver-filled deterministic pattern"),
         "{stdout:?}"
     );
     assert!(
@@ -4036,12 +4053,10 @@ train TinyLM on Corpus {\n    can_fail: true\n    a: f32[2, 2]\n    b: f32[2, 2]
 }
 
 #[test]
-fn run_backward_untouched_loss_is_planner_unknown_loss() {
-    // Hành vi quan sát thật: `unused` đã khai báo ở lowering (qua kiểm
-    // U-0205) nhưng không được op nào chạm tới nên không có TensorSpec
-    // trong plan; builder kiểm membership trong plan.tensors trước
-    // khi dựng graph nên trả UnknownLossTensor (không phải backward
-    // rỗng Ok) — pin đúng chuỗi quan sát được này.
+fn run_backward_untouched_loss_is_loss_not_computed() {
+    // `unused` đã khai báo (qua kiểm U-0205) nhưng không op nào của khối sinh
+    // ra nó: không có gì để lấy đạo hàm, nên backward bị chối (N-0042) thay vì
+    // chạy với đồ thị rỗng.
     // Loss khai báo f32[1, 1] (một phần tử) để luật một phần tử không chen vào
     // trước lỗi planner này.
     let program = "\
@@ -4050,7 +4065,9 @@ train TinyLM on Corpus {\n    can_fail: true\n    a: f32[2, 2]\n    unused: f32[
     assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
     assert!(stdout.is_empty(), "{stdout:?}");
     assert!(
-        stderr.contains("planner failed: backward loss tensor unused is not in the plan tensors"),
+        stderr.contains(
+            "N-0042: planner failed: backward loss tensor unused is not computed by any operation"
+        ),
         "{stderr:?}"
     );
     assert_release_order(&stderr);
@@ -5197,4 +5214,112 @@ fn dot5_infer_max_sequences_9_la_n0043() {
     assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
     assert!(stdout.is_empty(), "{stdout:?}");
     assert!(stderr.contains("N-0043"), "{stderr:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Đường lưu và lỗi infer (mục 1, 4): chạy trong thư mục tạm riêng để đường
+// tương đối trong chương trình rơi vào đó.
+// ---------------------------------------------------------------------------
+
+struct RunDir(PathBuf);
+
+impl RunDir {
+    fn new(tag: &str) -> RunDir {
+        let dir =
+            std::env::temp_dir().join(format!("mll_cli_run_dir_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục tạm");
+        RunDir(dir)
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `mll run prog.mll` với cwd là `dir`; trả về (mã thoát, stdout, stderr).
+fn run_in_dir(dir: &RunDir, source: &str) -> (i32, String, String) {
+    std::fs::write(dir.0.join("prog.mll"), source).expect("ghi chương trình");
+    let out = Command::new(env!("CARGO_BIN_EXE_mll"))
+        .current_dir(&dir.0)
+        .args(["run", "prog.mll"])
+        .output()
+        .expect("chạy binary mll");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Train 3 hoặc 600 epoch hồi quy tuyến tính nhỏ, lưu checkpoint bằng `save`.
+fn fit_program(epochs: u32, save: &str) -> String {
+    format!(
+        "train Fit on Corpus {{\n    can_fail: true\n    optimizer: AdamW {{ lr: 0.05, weight_decay: 0.0 }}\n    epochs: {epochs}\n    input x: f32[4, 2]\n    input t: f32[4, 1]\n    w: f32[2, 1] = zeros()\n    y = x @ w\n    e = y - t\n    s = e * e\n    l = mean(s)\n    backward(l)\n    {save}\n}}\n"
+    )
+}
+
+#[test]
+fn save_path_ending_in_slash_is_d0406_before_any_output() {
+    let dir = RunDir::new("save_slash");
+    let (code, stdout, stderr) =
+        run_in_dir(&dir, &fit_program(600, "save_checkpoint(\"ckpt_out/\", w)"));
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "không được in output: {stdout:?}");
+    let block = "D-0406: cannot read or write checkpoint file ckpt_out/\n  responsibility: DATA\n  phase: runtime\n  kind: io\n  io: checkpoint path ends with `/` or `/.`, which names a directory, not a file\n  file: ckpt_out/";
+    assert!(stderr.contains(block), "{stderr:?}");
+    assert!(
+        !dir.0.join("ckpt_out").exists(),
+        "không được tạo thư mục đích"
+    );
+}
+
+#[test]
+fn save_path_ending_in_slash_dot_is_d0406() {
+    let dir = RunDir::new("save_dot");
+    let (code, stdout, stderr) =
+        run_in_dir(&dir, &fit_program(3, "save_checkpoint(\"ckpt_out/.\", w)"));
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "không được in output: {stdout:?}");
+    assert!(
+        stderr.contains("D-0406: cannot read or write checkpoint file ckpt_out/."),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.contains(
+            "io: checkpoint path ends with `/` or `/.`, which names a directory, not a file"
+        ),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn save_to_existing_directory_is_d0406_is_a_directory() {
+    let dir = RunDir::new("save_isdir");
+    std::fs::create_dir(dir.0.join("isdir")).expect("tạo thư mục đích");
+    let (code, stdout, stderr) =
+        run_in_dir(&dir, &fit_program(600, "save_checkpoint(\"isdir\", w)"));
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "không được in output: {stdout:?}");
+    assert!(stderr.contains("D-0406"), "{stderr:?}");
+    assert!(stderr.contains("  io: is a directory"), "{stderr:?}");
+}
+
+#[test]
+fn save_checkpoint_in_infer_after_is_u0302_span_5_9() {
+    let dir = RunDir::new("infer_after");
+    let src = "infer T {\n    can_fail: true\n    w: f32[2, 2]\n    after whatever {\n        save_checkpoint(\"x.ckpt\", w)\n    }\n}\n";
+    let (code, stdout, stderr) = run_in_dir(&dir, src);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "không được in output: {stdout:?}");
+    assert!(
+        stderr.contains(
+            "U-0302: `save_checkpoint(...)` is not permitted in an infer block (train only)"
+        ),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("span: 5:9"), "{stderr:?}");
+    assert!(!dir.0.join("x.ckpt").exists(), "không được ghi checkpoint");
 }

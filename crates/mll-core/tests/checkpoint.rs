@@ -534,6 +534,36 @@ fn symlink_loop_is_an_error() {
     assert!(write_checkpoint(&a, &[]).is_err());
 }
 
+/// Symlink đặt sẵn ở tên file tạm dự đoán không bị đi theo/cắt nội dung:
+/// ghi dùng tên tạm khác, victim nguyên vẹn, save/load vẫn bình thường.
+#[cfg(unix)]
+#[test]
+fn preexisting_temp_symlink_does_not_truncate_victim() {
+    let dir = TempDir::new("tmp_symlink");
+    let victim = dir.path("victim.txt");
+    let content = b"victim content must stay intact";
+    std::fs::write(&victim, content).expect("tạo victim");
+    let path = dir.path("m.ckpt");
+    let expected_tmp = dir.path(&format!("m.ckpt.tmp{}", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &expected_tmp).expect("symlink file tạm");
+
+    check_checkpoint_path(&path).expect("kiểm đường ghi qua tên tạm khác");
+    assert_eq!(std::fs::read(&victim).expect("đọc victim"), content);
+
+    let tensors = sample_tensors();
+    write_checkpoint(&path, &tensors).expect("ghi qua tên tạm khác");
+    assert_eq!(std::fs::read(&victim).expect("đọc victim"), content);
+    assert_eq!(read_checkpoint(&path).expect("đọc lại"), tensors);
+    assert!(
+        std::fs::symlink_metadata(&expected_tmp)
+            .expect("symlink đặt sẵn còn nguyên")
+            .file_type()
+            .is_symlink()
+    );
+    std::fs::remove_file(&expected_tmp).expect("dọn symlink thử");
+    assert!(!dir.has_tmp_file(), "không còn file tạm mới");
+}
+
 /// Ghi đè giữ quyền của file cũ.
 #[cfg(unix)]
 #[test]
@@ -548,4 +578,51 @@ fn overwriting_keeps_the_file_mode() {
         let now = std::fs::metadata(&path).expect("đọc quyền").permissions();
         assert_eq!(now.mode() & 0o777, mode);
     }
+}
+
+// Đường ghi kết thúc bằng `/` hay `/.` là tên thư mục: kiểm trước phải chối,
+// không để lỗi `rename` hiện ra sau khi đã train xong.
+#[test]
+fn check_path_rejects_trailing_slash_and_dot_suffix() {
+    let dir = TempDir::new("slash_path");
+    for name in ["out/", "out/."] {
+        let path = dir.path(name);
+        let err = check_checkpoint_path(&path).expect_err("đường kết thúc bằng / phải lỗi");
+        assert_eq!(err.kind(), CheckpointErrorKind::Io, "{name}");
+        let text = err.to_string();
+        assert!(
+            text.contains("names a directory, not a file"),
+            "{name}: {text}"
+        );
+    }
+    assert!(
+        !dir.path("out").exists(),
+        "kiểm đường không được tạo thư mục"
+    );
+}
+
+// Đích đã là thư mục: lỗi Io với lý do "is a directory".
+#[test]
+fn check_path_rejects_existing_directory_as_is_a_directory() {
+    let dir = TempDir::new("isdir_check");
+    std::fs::create_dir(dir.path("isdir")).expect("tạo thư mục đích");
+    let err = check_checkpoint_path(&dir.path("isdir")).expect_err("đích là thư mục phải lỗi");
+    assert_eq!(err.kind(), CheckpointErrorKind::Io);
+    assert!(err.to_string().contains("is a directory"), "{err}");
+}
+
+/// Symlink có đích `x/` cũng là đường tên thư mục: phải lỗi, không tạo `x`.
+#[cfg(unix)]
+#[test]
+fn check_path_rejects_symlink_whose_target_ends_with_slash() {
+    let dir = TempDir::new("link_slash");
+    let link = dir.path("m.ckpt");
+    std::os::unix::fs::symlink("x/", &link).expect("tạo symlink tới x/");
+    let err = check_checkpoint_path(&link).expect_err("symlink tới x/ phải lỗi");
+    assert_eq!(err.kind(), CheckpointErrorKind::Io);
+    assert!(
+        err.to_string().contains("names a directory, not a file"),
+        "{err}"
+    );
+    assert!(!dir.path("x").exists(), "kiểm đường không được tạo x");
 }

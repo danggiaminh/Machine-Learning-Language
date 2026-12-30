@@ -40,7 +40,7 @@
 //! - Không phục hồi: X-0240 làm pool nhiễm; mọi thao tác ghi sau đó trả X-0240 (`Poisoned`), nên
 //!   không trang nào được cấp từ pool không còn tin được. Runtime dừng session và dump bằng
 //!   [`PagedPool::tags`], [`PagedPool::free_list`], [`PagedPool::block_table`].
-//! - Chi phí metadata: 4·P (free) + 4·P (tag) + 4·B·M (bảng trang) + 4·B (slot trống) + B slot.
+//! - Chi phí metadata: 4·P (free) + 4·P (tag) + 4·B·M (bảng trang) + 4·B (slot trống) + B × size_of::<Slot>() (slot).
 //!   Công thức này là [`PagedPool::metadata_bytes`], dùng để kiểm ngân sách trước cấp phát.
 
 use core::fmt;

@@ -179,6 +179,37 @@ fn missing_can_fail_is_u0303() {
 }
 
 #[test]
+fn untyped_can_fail_true_is_accepted() {
+    let src = "train T on C {\n    can_fail: true\n}\n";
+    let program = parse(src).expect("parse Ok");
+    let errors = check_program_regions(&program);
+    assert!(
+        errors.is_empty(),
+        "can_fail không kiểu phải hợp lệ: {errors:?}"
+    );
+}
+
+#[test]
+fn typed_can_fail_fields_do_not_satisfy_u0303() {
+    for field in ["can_fail: bool = true", "can_fail: f32[] = true"] {
+        let src = format!("train T on C {{\n    {field}\n}}\n");
+        let program = parse(&src).expect("parse Ok");
+        let errors = check_program_regions(&program);
+        assert_eq!(
+            errors.len(),
+            1,
+            "{field} phải chỉ thiếu can_fail: {errors:?}"
+        );
+        assert!(
+            matches!(errors[0].kind, RegionErrorKind::MissingCanFail { .. }),
+            "{field} phải ra MissingCanFail: {errors:?}"
+        );
+        assert_eq!(errors[0].code_number(), 303, "{field} phải là U-0303");
+        assert_eq!(errors[0].diagnostic().code().to_string(), "U-0303");
+    }
+}
+
+#[test]
 fn fixture_train_tinylm_passes_region_check() {
     let src = include_str!("../../../tests/fixtures/mll/train_tinylm.mll");
     let program = parse(src).expect("fixture phải parse Ok");
@@ -621,4 +652,29 @@ fn optimizer_and_epochs_have_no_region_error() {
     let src = "train T on C {\n    can_fail: true\n    memory: TrainMemory {\n        budget: 1 GiB\n    }\n    optimizer: AdamW {\n        lr: 0.5\n        weight_decay: 0.0\n    }\n    epochs: 3\n    w1: f32[2, 2]\n    y = scale(w1, 2.0)\n    l = sum(y)\n    backward(l)\n}\n";
     let errors = prog_errors(src);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Hằng âm trong khai báo và gán state không bị báo U-0301.
+#[test]
+fn negative_literal_state_is_not_u0301() {
+    let sources = [
+        "train T on C {\n    can_fail: true\n    best: f32[] = -1.0\n}\n",
+        "train T on C {\n    can_fail: true\n    best: f32[] = 1.0\n    best = -2.0\n}\n",
+        "train T on C {\n    can_fail: true\n    best: f32[] = 1.0\n    after update {\n        best = -2.0\n    }\n}\n",
+    ];
+    for src in sources {
+        let errors = prog_errors(src);
+        assert!(errors.is_empty(), "không được có lỗi: {errors:?}\n{src}");
+    }
+}
+
+/// `save_checkpoint` trong `after` của infer là U-0302 (train only).
+#[test]
+fn save_checkpoint_in_infer_after_block_is_u0302() {
+    let src = "infer T {\n    can_fail: true\n    w: f32[2, 2]\n    after whatever {\n        save_checkpoint(\"x.ckpt\", w)\n    }\n}\n";
+    let errors = prog_errors(src);
+    assert!(
+        errors.iter().any(|e| e.code_number() == 302),
+        "phải có U-0302: {errors:?}"
+    );
 }

@@ -19,9 +19,9 @@
 //!    đọc đầu (điều 2(b)) sẽ sót `mlockall` xảy ra giữa chuỗi; V1 mang VmLck và được kiểm TRƯỚC
 //!    Δ (xem `classify_post_warmup`).
 //!
-//! Mã lỗi: [`InitCode`] là cấu trúc TẠM, cho tới khi 10 mã init và R-0116 có trong
-//! `mll_core::diag`; khi đó thay `InitCode` bằng mã của diag.rs. Hiện
-//! [`InitCode::to_code`] dựng `mll_core::diag::Code` qua `Code::new` sẵn có, không sửa diag.rs.
+//! Mã lỗi: [`InitCode`] là enum mã init của backend (giá trị số của biến thể nằm trong từ
+//! trạng thái). Mọi mã của nó đã đăng ký trong `mll_core::diag`; [`InitCode::to_code`] đổi sang
+//! `mll_core::diag::Code` qua `Code::new`.
 //! Ánh xạ errno: mở hoặc đọc `/proc` lỗi EMFILE, ENFILE, ENOMEM → R-0116
 //! ([`proc_errno_code`]); R-0114 chỉ còn nghĩa ENOMEM của ánh xạ thử 3(c) ([`probe_errno_code`]).
 //!
@@ -315,9 +315,9 @@ const _: () = assert!(fill_covers_reads());
 // Mã chẩn đoán
 // ---------------------------------------------------------------------------------------------
 
-/// Mã chẩn đoán của init. Cấu trúc TẠM: khi diag.rs có 10 mã init và R-0116,
-/// thay enum này bằng mã của diag.rs. X-0212 là mã đã có. Giá trị số của
-/// biến thể là mã trong từ trạng thái (bit 8–15); R0116 lấy 12 để không đổi số của mã cũ.
+/// Mã chẩn đoán của init, mỗi biến thể ứng với một mã đã đăng ký trong `mll_core::diag`
+/// ([`InitCode::to_code`]). Giá trị số của biến thể là mã trong từ trạng thái (bit 8–15);
+/// R0116 lấy 12 để không đổi số của mã cũ.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InitCode {

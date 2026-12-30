@@ -181,3 +181,118 @@ fn h6_bf16_cast_short_tensors_cover_scalar_tail() {
         run_cast_lanes(&format!("đuôi, độ dài {len}"), bits);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cast bf16 -> f32 (L-1) và f16 -> f32 qua cả hai làn.
+// ---------------------------------------------------------------------------
+
+/// Mã dtype trong mll-core/src/dtype.rs: F16 = 4.
+const DTYPE_F16: i32 = 4;
+
+/// Cast một tensor 1 chiều nguồn `dtype_in` (bf16 hoặc f16) sang f32; trả trạng thái FFI.
+fn cast_up_lane(fast: bool, input: &mut [u16], dtype_in: i32, out: &mut [u32]) -> i32 {
+    let n = input.len() as i64;
+    let in_t = tensor(input.as_mut_ptr().cast::<c_void>(), dtype_in, n);
+    let out_t = tensor(out.as_mut_ptr().cast::<c_void>(), DTYPE_F32, n);
+    unsafe {
+        if fast {
+            let need = mll_cast_avx2_workspace(&out_t, &in_t);
+            let mut ws = vec![0u8; need.max(8)];
+            mll_cast_avx2(&out_t, &in_t, ws.as_mut_ptr().cast::<c_void>(), ws.len())
+        } else {
+            let need = mll_cast_workspace(&out_t, &in_t);
+            let mut ws = vec![0u8; need.max(8)];
+            mll_cast(&out_t, &in_t, ws.as_mut_ptr().cast::<c_void>(), ws.len())
+        }
+    }
+}
+
+/// Kỳ vọng f32 của một mẫu bf16: NaN được làm câm (đặt bit 0x40), còn lại dịch 16 bit.
+fn expected_f32_from_bf16(b: u16) -> u32 {
+    if b & 0x7FFF > 0x7F80 {
+        u32::from(b | 0x40) << 16
+    } else {
+        u32::from(b) << 16
+    }
+}
+
+const LANE_NAMES: [(&str, bool); 2] = [("Ref mll_cast", false), ("Fast mll_cast_avx2", true)];
+
+// Đúng 11 phần tử (8 làn vector + 3 đuôi), cả hai làn phải ra đúng từng bit.
+#[test]
+fn h6_bf16_to_f32_signaling_nan_is_quieted_on_both_lanes() {
+    if !have_avx2_f16c() {
+        return;
+    }
+    let input: Vec<u16> = vec![
+        0x7F81, 0xFF81, 0x7FBF, 0x7FC0, 0x7FC1, 0x7F80, 0xFF80, 0x3F80, 0x7F81, 0xFF81, 0x7FBF,
+    ];
+    let want: [u32; 11] = [
+        0x7FC1_0000,
+        0xFFC1_0000,
+        0x7FFF_0000,
+        0x7FC0_0000,
+        0x7FC1_0000,
+        0x7F80_0000,
+        0xFF80_0000,
+        0x3F80_0000,
+        0x7FC1_0000,
+        0xFFC1_0000,
+        0x7FFF_0000,
+    ];
+    for (lane, fast) in LANE_NAMES {
+        let mut bits_in = input.clone();
+        let mut out = vec![0xDEAD_BEEFu32; input.len()];
+        let st = cast_up_lane(fast, &mut bits_in, DTYPE_BF16, &mut out);
+        assert_eq!(st, MLL_OK, "{lane}: trạng thái FFI");
+        assert_eq!(out, want, "{lane}");
+    }
+}
+
+// Đủ 65536 mẫu bf16: mỗi làn khớp kỳ vọng, và fast trùng bit ref.
+#[test]
+fn h6_bf16_to_f32_all_65536_samples_match_expected_and_ref() {
+    if !have_avx2_f16c() {
+        return;
+    }
+    let all: Vec<u16> = (0..=u16::MAX).collect();
+    let mut results: Vec<Vec<u32>> = Vec::new();
+    for (lane, fast) in LANE_NAMES {
+        let mut input = all.clone();
+        let mut out = vec![0u32; all.len()];
+        let st = cast_up_lane(fast, &mut input, DTYPE_BF16, &mut out);
+        assert_eq!(st, MLL_OK, "{lane}: trạng thái FFI");
+        for (i, (&b, &got)) in all.iter().zip(&out).enumerate() {
+            let want = expected_f32_from_bf16(b);
+            assert!(
+                got == want,
+                "{lane}, mẫu {i}: vào 0x{b:04x}, ra 0x{got:08x}, kỳ vọng 0x{want:08x}"
+            );
+        }
+        results.push(out);
+    }
+    assert!(results[0] == results[1], "fast phải trùng bit ref");
+}
+
+// Đủ 65536 mẫu f16: fast trùng bit ref.
+#[test]
+fn h6_f16_to_f32_all_65536_samples_fast_matches_ref() {
+    if !have_avx2_f16c() {
+        return;
+    }
+    let all: Vec<u16> = (0..=u16::MAX).collect();
+    let mut results: Vec<Vec<u32>> = Vec::new();
+    for (lane, fast) in LANE_NAMES {
+        let mut input = all.clone();
+        let mut out = vec![0u32; all.len()];
+        let st = cast_up_lane(fast, &mut input, DTYPE_F16, &mut out);
+        assert_eq!(st, MLL_OK, "{lane}: trạng thái FFI");
+        results.push(out);
+    }
+    if let Some(i) = results[0].iter().zip(&results[1]).position(|(a, b)| a != b) {
+        panic!(
+            "f16 mẫu 0x{:04x}: ref 0x{:08x}, fast 0x{:08x}",
+            all[i], results[0][i], results[1][i]
+        );
+    }
+}

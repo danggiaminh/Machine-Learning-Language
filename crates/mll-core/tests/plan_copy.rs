@@ -19,7 +19,7 @@
 
 use mll_core::plan::types::MatmulRoute;
 use mll_core::plan::{
-    CopyCallSpec, CopyOperand, CopyOperandSpec, EffectiveCopyCall, EffectiveMatmul,
+    CopyCallSpec, CopyOperand, CopyOperandSpec, CopyTiming, EffectiveCopyCall, EffectiveMatmul,
     EffectiveSample, KernelPath, MatmulCallSpec, MatmulOperandSpec, PlanCalls, PlanConfig,
     PlannedTensor, PlannerError, SampleCallSpec, SampleOperandSpec, SessionPlanInput, StepPlan,
     TensorSpec, VerifyErrorKind, plan_step_calls, verify_step,
@@ -712,5 +712,126 @@ fn calls_without_copy_leave_copy_ops_empty() {
     assert!(
         errors.is_empty(),
         "guard: plan with_sample phải qua verifier: {errors:?}"
+    );
+}
+
+fn row_major_matmul(id: &str, op_index: u32) -> MatmulCallSpec {
+    MatmulCallSpec {
+        id: id.to_string(),
+        op_index,
+        a: matmul_operand("a", 2, 3),
+        b: matmul_operand("b", 3, 4),
+        out: matmul_operand("out", 2, 4),
+    }
+}
+
+fn matmul_tensors() -> Vec<TensorSpec> {
+    vec![
+        TensorSpec::new("a", 24, 0, 1),
+        TensorSpec::new("b", 48, 0, 1),
+        TensorSpec::new("out", 32, 1, 1),
+    ]
+}
+
+#[test]
+fn valid_matmul_plan_is_ok() {
+    let plan = plan(&matmul_tensors(), &[row_major_matmul("mm1", 1)], &[], &[])
+        .expect("matmul hợp lệ phải Ok");
+    assert_eq!(plan.matmuls.len(), 1);
+    assert!(plan.copies.is_empty());
+    let errors = verify_step(&plan);
+    assert!(
+        errors.is_empty(),
+        "plan matmul hợp lệ phải qua verifier: {errors:?}"
+    );
+}
+
+#[test]
+fn matmul_not_live_a_is_rejected_by_planner() {
+    // a chết trước op 1 (last=0) nhưng matmul chạy ở op_index=1.
+    let tensors = vec![
+        TensorSpec::new("a", 24, 0, 0),
+        TensorSpec::new("b", 48, 0, 1),
+        TensorSpec::new("out", 32, 1, 1),
+    ];
+    let err = plan(&tensors, &[row_major_matmul("mm1", 1)], &[], &[])
+        .expect_err("a không sống tại op 1 phải Err ở planner");
+    assert!(
+        matches!(
+            &err,
+            PlannerError::MatmulShape { call_id, detail }
+                if call_id == "mm1"
+                    && detail.contains("operand A tensor a live range [0, 0] does not cover op_index 1")
+        ),
+        "phải là MatmulShape(mm1, live range...), được: {err:?}"
+    );
+}
+
+#[test]
+fn matmul_not_live_out_with_output_copy_layout_is_rejected_by_planner() {
+    // out cột-chính (layout phải chèn copy đầu ra) nhưng chết trước op 1.
+    let tensors = vec![
+        TensorSpec::new("a", 24, 0, 1),
+        TensorSpec::new("b", 48, 0, 1),
+        TensorSpec::new("out", 32, 0, 0),
+    ];
+    let mut mm = row_major_matmul("mm1", 1);
+    mm.out.stride0 = 1;
+    mm.out.stride1 = 2;
+    let err =
+        plan(&tensors, &[mm], &[], &[]).expect_err("out không sống tại op 1 phải Err ở planner");
+    assert!(
+        matches!(
+            &err,
+            PlannerError::MatmulShape { call_id, detail }
+                if call_id == "mm1"
+                    && detail.contains("operand Out tensor out live range [0, 0] does not cover op_index 1")
+        ),
+        "phải là MatmulShape(mm1, live range...), được: {err:?}"
+    );
+}
+
+#[test]
+fn matmul_generated_input_copy_is_live_and_verifies() {
+    // a broadcast cần copy đầu vào; nguồn sống tại op 1 nên plan phải Ok và
+    // bản copy tổng hợp phải qua verifier.
+    let mut mm = row_major_matmul("mm1", 1);
+    mm.a.stride0 = 0;
+    let plan = plan(&matmul_tensors(), &[mm], &[], &[]).expect("matmul kèm input copy phải Ok");
+    assert!(
+        plan.copies
+            .iter()
+            .any(|c| c.operand == CopyOperand::A && c.timing == CopyTiming::BeforeMatmul),
+        "phải chèn copy đầu vào A: {:?}",
+        plan.copies
+    );
+    let errors = verify_step(&plan);
+    assert!(
+        errors.is_empty(),
+        "plan matmul kèm input copy phải qua verifier: {errors:?}"
+    );
+}
+
+#[test]
+fn matmul_dead_copy_source_is_rejected_by_planner() {
+    // Cùng layout broadcast nhưng nguồn a chết trước op 1: planner phải từ
+    // chối trước khi sinh copy (thay vì để verifier báo MatmulCopyLiveRange).
+    let tensors = vec![
+        TensorSpec::new("a", 24, 0, 0),
+        TensorSpec::new("b", 48, 0, 1),
+        TensorSpec::new("out", 32, 1, 1),
+    ];
+    let mut mm = row_major_matmul("mm1", 1);
+    mm.a.stride0 = 0;
+    let err =
+        plan(&tensors, &[mm], &[], &[]).expect_err("nguồn copy a chết tại op 1 phải Err ở planner");
+    assert!(
+        matches!(
+            &err,
+            PlannerError::MatmulShape { call_id, detail }
+                if call_id == "mm1"
+                    && detail.contains("operand A tensor a live range [0, 0] does not cover op_index 1")
+        ),
+        "phải là MatmulShape(mm1, live range...), được: {err:?}"
     );
 }

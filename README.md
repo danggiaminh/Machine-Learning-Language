@@ -57,23 +57,21 @@ Khi tensor đầu vào chưa có giá trị, driver tự điền dữ liệu m�
 | Mạng nơ-ron | `embedding(idx, w)`, `cross_entropy(logits, target)`, `rmsnorm(x, w, 0.00001)`, `layernorm(x, w, b, 0.00001)`, `rope(x, cos, sin, heads)`, `dense_attention(q, k, v, scale, causal)` |
 | Lấy mẫu | `sample(logits, temperature, top_k, seed)`, `(v, i) = topk(x, k)` |
 
-Đối số của hàm là tên tensor hoặc hằng số; biểu thức thì gán vào một tên ở dòng riêng trước. Đi ngược (`backward`) chưa qua được `topk`, `axpy` và attention dùng cache (báo `N-0042`); `argmax`, `sample`, `==`, `<` không có đạo hàm.
+Đối số của hàm là tên tensor hoặc hằng số; biểu thức thì gán vào một tên ở dòng riêng trước. Đi ngược (`backward`) chưa qua được `topk`, `axpy` và attention dùng cache (báo `N-0042`); `argmax`, `sample`, `==`, `<` không có đạo hàm. `backward(l)` đòi `l` do một phép tính sinh ra; gọi trên đầu vào, tham số hay hằng thì báo `N-0042`.
 
 ## Huấn luyện
 
 Hồi quy tuyến tính `t = x @ w`, đáp số là `w = [2, -1]`. Tạo dữ liệu:
 
-```sh
-python3 - <<'PY'
-import struct
-def tensor(name, rows, cols, values):
-    n = name.encode()
-    return (struct.pack("<H", len(n)) + n + struct.pack("<iIqqQ", 2, 2, rows, cols, 4 * len(values))
-            + struct.pack(f"<{len(values)}f", *values))
-x = [1, 2, -1, 0.5, 0.25, -2, 3, 1]
-t = [2 * x[i] - x[i + 1] for i in range(0, 8, 2)]
-open("data.ckpt", "wb").write(b"MLLCKP01" + struct.pack("<II", 1, 2) + tensor("x", 4, 2, x) + tensor("t", 4, 1, t))
-PY
+```bash
+# x = [1 2; -1 0.5; 0.25 -2; 3 1], t = [0; -2.5; 2.5; 5]
+{
+  printf 'MLLCKP01\x01\0\0\0\x02\0\0\0'
+  printf '\x01\0x\x02\0\0\0\x02\0\0\0\x04\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x20\0\0\0\0\0\0\0'
+  printf '\0\0\x80\x3f\0\0\0\x40\0\0\x80\xbf\0\0\0\x3f\0\0\x80\x3e\0\0\0\xc0\0\0\x40\x40\0\0\x80\x3f'
+  printf '\x01\0t\x02\0\0\0\x02\0\0\0\x04\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x10\0\0\0\0\0\0\0'
+  printf '\0\0\0\0\0\0\x20\xc0\0\0\x20\x40\0\0\xa0\x40'
+} > data.ckpt
 ```
 
 Lưu thành `fit.mll`:
@@ -157,10 +155,12 @@ infer TinyLM {
 
 Prompt là file `.tok`: 8 byte `MLLTOK01`, hai số u32 `1` và `0`, rồi các token i64, tất cả little-endian.
 
-```sh
-python3 -c "import struct; open('prompt.tok','wb').write(b'MLLTOK01' + struct.pack('<2I3q', 1, 0, 1, 2, 5))"
+```bash
+printf 'MLLTOK01\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0' > prompt.tok
 cargo run --bin mll -- run --no-tensors --input prompt=prompt.tok gen.mll
 ```
+
+`--input <cổng>=<file.tok>` phân giải đường dẫn tương đối theo thư mục hiện hành; còn `source` của `dataset` và đường dẫn trong `save_checkpoint`/`load_checkpoint` phân giải tương đối theo thư mục chứa file `.mll` (đường dẫn tuyệt đối giữ nguyên).
 
 Dòng `s: prompt 3 tokens, cache N/576 tokens` cho biết prompt dài bao nhiêu và cache đang giữ bao nhiêu token lúc dừng. Ví dụ này chưa nạp trọng số nên token sinh ra không có nghĩa; thêm `load_checkpoint("model.ckpt")` để dùng trọng số thật.
 
@@ -176,7 +176,7 @@ Dòng `s: prompt 3 tokens, cache N/576 tokens` cho biết prompt dài bao nhiêu
 
 Cần có:
 
-- Linux x86_64 với glibc, CPU có AVX2 và FMA
+- Linux x86_64 với glibc, CPU có AVX2, FMA và F16C
 - Rust 1.101.0 (`rust-toolchain.toml` ghim bản này; rustup tự tải)
 - GCC, make, git
 - OpenBLAS 0.3.29, bản một luồng dùng lõi Haswell
@@ -237,18 +237,18 @@ Lỗi trong chương trình `.mll` in mã ở dòng đầu và vị trí ở tr�
 
 ### Biến môi trường
 
-- `MLL_THREADS=N`: số luồng (1 là đơn luồng). Không đặt thì nhân ma trận ở làn `fast` dùng mọi lõi vật lý, phép tính từng phần tử trên tensor lớn dùng mọi luồng logic.
-- `MLL_KERNEL_PATH=ref|fast|gpu`: chọn làn kernel. Không đặt thì chạy `fast`, hoặc `ref` nếu CPU thiếu AVX2, FMA hay F16C. `ref` là làn chuẩn bit. `fast` dùng AVX2 và FMA, `gpu` đưa matmul lớn lên GPU; kết quả của hai làn này chỉ nằm trong dung sai so với `ref`. Cần kết quả trùng bit giữa các máy thì đặt `MLL_KERNEL_PATH=ref`.
+- `MLL_THREADS=N`: số luồng (1 là đơn luồng). Không đặt thì nhân ma trận ở làn `fast` dùng mọi lõi vật lý, các phép `+ - * /` trên tensor từ 65536 phần tử dùng mọi luồng logic.
+- `MLL_KERNEL_PATH=ref|fast|gpu`: chọn làn kernel. Không đặt thì chạy `fast`, hoặc `ref` nếu CPU thiếu AVX2, FMA hay F16C. `ref` là làn chuẩn bit. `fast` dùng AVX2, FMA và F16C, `gpu` đưa matmul lớn lên GPU; kết quả của hai làn này chỉ nằm trong dung sai so với `ref`. Cần kết quả trùng bit giữa các máy thì đặt `MLL_KERNEL_PATH=ref` và dùng cùng bản glibc, vì làn `ref` gọi hàm toán của libm.
 - `MLL_VULKAN_DIR`: thư mục chứa `libvulkan.so.1`, dùng lúc build. Không đặt thì hỏi `ldconfig`.
 - `mll run --no-tensors`: in `...` thay cho giá trị tensor.
 
 ## Matmul trên GPU (Vulkan compute)
 
 ```sh
-MLL_KERNEL_PATH=gpu cargo run --release --bin mll -- run train.mll
+MLL_KERNEL_PATH=gpu cargo run --release --bin mll -- run fit.mll
 ```
 
-mll gọi thẳng `libvulkan.so.1` qua FFI. Lúc build chỉ cần thư viện đó, không cần SDK; không tìm thấy thì build vẫn xong (kèm cảnh báo) và chọn `gpu` sẽ báo lỗi. Lúc chạy cần driver Vulkan của một GPU thật; bản Vulkan chạy trên CPU (llvmpipe) bị từ chối. Trên Fedora và RHEL, gói cần có là `vulkan-loader-devel` và `mesa-vulkan-drivers`.
+mll gọi thẳng `libvulkan.so.1` qua FFI. Lúc build chỉ cần thư viện đó, không cần SDK; không tìm thấy thì build vẫn xong (kèm cảnh báo) và chọn `gpu` sẽ báo lỗi. Lúc chạy cần driver Vulkan của một GPU thật; bản Vulkan chạy trên CPU (llvmpipe) bị từ chối. Trên Fedora và RHEL, gói cần có là `vulkan-loader` và `mesa-vulkan-drivers`.
 
 Làn `gpu` giống `ref`, trừ một điểm: matmul `@` f32 hai chiều chạy trên GPU khi M, K, N đều từ 128 trở lên và M·K·N từ 2²⁶ (khoảng 67 triệu). Matmul nhỏ hơn, matmul mỏng, kiểu khác f32, matmul trong `backward` và mọi phép tính khác chạy trên CPU. Cuối lượt chạy, stderr cho biết bao nhiêu matmul đã lên GPU:
 
@@ -300,7 +300,7 @@ Backend chưa hiện thực thì không chọn được: `MLL_KERNEL_PATH` chỉ
 
 ## Build và test
 
-`MLL_BUILD_DIR` phải là một thư mục nằm ngoài repo. `MLL_OPENBLAS_DIR` và `LD_LIBRARY_PATH` đặt như ở mục Cài đặt.
+`MLL_BUILD_DIR` phải là một thư mục nằm ngoài repo. `MLL_OPENBLAS_DIR` và `LD_LIBRARY_PATH` đặt như ở mục Cài đặt. Test cần thêm `strace` trên `PATH` (thiếu thì một ca trong `blas_init` báo lỗi).
 
 ```sh
 export MLL_BUILD_DIR="$HOME/.cache/mll-build"

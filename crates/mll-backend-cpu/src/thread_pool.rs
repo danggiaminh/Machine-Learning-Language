@@ -10,10 +10,18 @@
 //! # Ràng buộc: pool KHÔNG BAO GIỜ chạm OpenBLAS
 //!
 //! OpenBLAS được dùng ở chế độ `SINGLE_THREADED` (cổng điều 1 trong
-//! `crate::blas_init` đòi nhãn này và `openblas_get_num_threads() == 1`), và
-//! mọi lời gọi OpenBLAS phải chạy trên đúng luồng đã chạy init OpenBLAS
-//! (luồng chính; xem doc Safety của các hàm `dispatch_*_checked` và
-//! [`crate::dispatch::require_blas_ready`]).
+//! `crate::blas_init` đòi nhãn này và `openblas_get_num_threads() == 1`). Chỉ
+//! hai luồng được gọi nó:
+//!
+//! - luồng đã chạy init OpenBLAS (luồng chính; xem doc Safety của các hàm
+//!   `dispatch_*_checked` và [`crate::dispatch::require_blas_ready`]), và
+//! - worker BLAS riêng `mll-blas-1` do pha 2 của init
+//!   ([`crate::blas_init::init_parallel`]) tạo: nó chỉ nhận việc khi luồng kia
+//!   đang giữ chốt OpenBLAS của dispatch (vòng ấm của pha 2 và các lời gọi cặp
+//!   `matmul_rows_pair`, `matmul_pair_two`).
+//!
+//! Nhờ vậy không bao giờ có quá hai lời gọi OpenBLAS đồng thời, khớp số vùng
+//! đệm mà ngân sách session tính (`crate::blas_init::openblas_regions`).
 //!
 //! Vì vậy worker của pool này:
 //!

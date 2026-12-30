@@ -165,6 +165,7 @@ fn prepare_with(
         synthetic_bindings,
         train: regions.train,
         weight_inits: lowered.weight_inits.clone(),
+        row_vectors: lowered.row_vectors.clone(),
     })
 }
 
@@ -578,13 +579,14 @@ impl TensorTable {
                 top_k,
                 rows,
                 cols,
+                dest_ndim,
                 ..
             } => {
                 self.touch(logits, *rows, *cols, DType::F32, 2, step);
-                // `top_k = 1` chạy argmax (xem nhánh spec bên dưới): đích là
-                // scalar i64 như đích argmax, cùng 8 byte với `[1, 1]`.
+                // `top_k = 1` chạy argmax (xem `push_sample`) nhưng đích giữ
+                // shape của sample (`dest_ndim`, một phần tử).
                 if *top_k == 1 {
-                    self.touch(dest, 1, 1, DType::I64, 0, step);
+                    self.touch(dest, 1, 1, DType::I64, *dest_ndim, step);
                 } else {
                     self.touch(dest, *rows, 1, DType::I64, 2, step);
                 }
@@ -954,7 +956,8 @@ impl CallSpecs {
             } => {
                 // CLI v1: cả ba toán hạng liên tục (cols, 1) khớp binding
                 // toàn cục; idx là i32 (4 byte) hoặc i64 (8 byte) theo
-                // dtype đã khai báo, weight/out f32.
+                // dtype đã khai báo, weight/out f32. idx 0-D giữ descriptor 0-D;
+                // dispatcher đưa out `[1, D]` về `[D]` cho kernel.
                 let idx_op = EmbeddingOperandSpec {
                     tensor: idx.clone(),
                     rows: *idx_rows,
@@ -1463,8 +1466,9 @@ impl CallSpecs {
         let op_index = idx as u32;
         match call {
             // `top_k = 1` là greedy ở mọi nơi trong CLI: chạy argmax
-            // trên logits `[1, C]` (lowering đòi đúng một hàng) vào đích scalar
-            // i64, kernel sample không đổi. `temperature` vẫn phải hợp lệ như
+            // trên logits một hàng (lowering đòi đúng vậy) vào đích i64 một
+            // phần tử (dispatcher đưa nó về scalar cho kernel argmax), kernel
+            // sample không đổi. `temperature` vẫn phải hợp lệ như
             // khi gọi sample: cùng luật và cùng lỗi của planner. Dòng báo cáo
             // giữ lời gọi sample của nguồn.
             LoweredCall::Sample {
@@ -1523,6 +1527,7 @@ impl CallSpecs {
                 seed,
                 rows,
                 cols,
+                ..
             } => {
                 // logits liên tục (cols, 1) elem 4 khớp binding toàn
                 // cục; out [R, 1] stride (1, 1) elem 8 (i64).

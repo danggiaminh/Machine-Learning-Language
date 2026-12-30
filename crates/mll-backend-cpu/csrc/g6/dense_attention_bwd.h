@@ -165,8 +165,14 @@ MLL_API mll_status mll_dense_attention_backward(const mll_tensor *grad_q,
  * Đường nhanh (mll_dense_attention_backward_avx2,
  * fast/avx2/dense_attention_backward.c)
  *
- * - Chữ ký, tham số và workspace như ref: hàm _avx2_workspace trả đúng need
- *   của ref ở mọi mô tả (thân vector dùng bố cục f32 của ref).
+ * - Chữ ký và tham số như ref. Workspace tối thiểu là need của ref (thân
+ *   vector dùng bố cục f32 của ref), nhưng _avx2_workspace trả nhiều hơn: với
+ *   f32, S >= 1, D >= 1 và mô tả hợp lệ ở bước 1-5 là need + 7 * row, row =
+ *   đoạn cache S + đoạn D (mỗi đoạn làm tròn lên bội MLL_WS_ALIGN); ngoài
+ *   phạm vi đó, hoặc khi phép cộng tràn, đúng need của ref. Phần sau need chỉ
+ *   để gom tới 8 hàng truy vấn (kết quả trùng bit khi gom và không gom); kernel
+ *   chỉ ghi vào đó tới trước tensor đầu tiên nằm sau need, nên gặp tensor thì
+ *   gom ít hàng hơn, không trả lỗi (mã trạng thái như ref).
  * - Cổng: đường vector chỉ chạy khi bảy bản chụp qua mọi bước kiểm 1-12 của
  *   ref (chép nguyên văn, nên chỉ chặt hơn ref) và thuộc phạm vi: dtype f32,
  *   cả bảy tensor có phần tử, stride chiều cuối của q, k, v, grad_out, grad_q
@@ -183,7 +189,8 @@ MLL_API mll_status mll_dense_attention_backward(const mll_tensor *grad_q,
  * - Hỏng thế nào / phòng: cổng lỏng hơn ref sẽ cho kết quả ở chỗ ref báo
  *   lỗi; phòng bằng chép nguyên văn các bước 1-12 và chỉ thêm điều kiện.
  *   Đọc/ghi ngoài vùng: mọi offset nằm trong byte-range đã kiểm và trong
- *   span của acc_k/acc_v. Test: so hai lane (causal, nhiều
+ *   span của acc_k/acc_v. Ghi đè tensor bằng hàng đệm sau need: chặn bằng
+ *   cách cắt phần ws dùng được trước tensor đó. Test: so hai lane (causal, nhiều
  *   head, L khác S, D lẻ, stride, NaN/inf) và so mã trạng thái với ref.
  */
 MLL_API size_t mll_dense_attention_backward_avx2_workspace(const mll_tensor *grad_q,

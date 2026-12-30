@@ -1,23 +1,17 @@
 //! Trình điều khiển `mll run <file.mll>`.
 //!
-//! Phạm vi lượt này (suy luận sau khi đối chiếu các nền đã có): compiler tầng
-//! giữa chưa hạ được chương trình tổng quát, nên driver chỉ hạ được các khai
-//! báo tensor hai chiều cố định và phép gán binary giữa hai tên tensor
-//! `f32` đã khai báo thuần (ngoại lệ embedding : `y = embedding(idx, w)`,
-//! idx khai báo `i32`/`i64` 2-D, w khai báo `f32` 2-D): nhân ma trận `tên = a @ b` hoặc elementwise
-//! `tên = a + b` / `a - b` / `a * b` / `a / b`; ngoài ra driver hạ phép gán
-//! unary dạng hàm `tên = silu(x)` / `gelu(x)` / `relu(x)` với đúng một đối số là
-//! tên tensor đã khai báo, shape đích bằng shape nguồn, báo cáo in dạng hàm
-//! `tên = silu(x): [...]`; phép so sánh `tên = a == b` / `tên = a < b` và
-//! dạng hàm `tên = minimum(a, b)` / `tên = maximum(a, b)` với toán hạng
-//! `f32` cùng shape (phần hạn chế v1 ở dưới). Phân định theo toán tử:
-//! `@` luôn là matmul và đòi `a.cols == b.rows`, lệch là U-0203;
-//! `*`/`+`/`-`/`/` luôn elementwise và đòi shape bằng nhau, lệch shape là
-//! U-0203. Báo cáo in matmul bằng `@`. Mọi dạng khác dừng bằng đúng một thông báo có tiền tố kèm trace
-//! giải phóng vùng đúng thứ tự `scratch`, `step`, `request`, `session`.
+//! Driver hạ khai báo tensor có shape cố định (tới hai chiều; 0-D và 1-D ở
+//! các vai trò nêu dưới), cổng có cận và các câu một op: `tên = a @ b`,
+//! elementwise `a + b` / `a - b` / `a * b` / `a / b`, so sánh `a == b` /
+//! `a < b` và lời gọi op dạng hàm (`lower_call`; `topk` trả cặp). Báo cáo in
+//! matmul bằng `@`, op dạng hàm in đúng lời gọi. `@` luôn là matmul và đòi
+//! `a.cols == b.rows`, lệch là U-0203; `*`/`+`/`-`/`/` luôn elementwise,
+//! broadcast theo NumPy, shape không broadcast được là U-0203. Dạng chưa hạ
+//! được dừng bằng đúng một thông báo có tiền tố kèm trace giải phóng vùng đúng
+//! thứ tự `scratch`, `step`, `request`, `session`.
 //!Lỗi đã có mã đăng ký đi qua `codes::lookup` lấy phase và
-//! trục trách nhiệm theo tiền tố; lỗi chưa có mã đăng ký dùng bề
-//! mặt tạm `DriverFailure::unregistered`, không
+//! trục trách nhiệm theo tiền tố; lỗi nội bộ của driver chưa có mã riêng
+//! dùng ICE-0502 qua `DriverFailure::unregistered`, không
 //! mượn mã sai nghĩa.
 //!
 //! Cổng kiểm trước khi hạ: `run_program` gọi `mll_core::check::check_program`
@@ -55,7 +49,9 @@
 //! `param <tên>: [...]` sau cập nhật. Không có optimizer thì báo cáo như trước.
 //!
 //! Hạng ngữ nghĩa: embedding với idx 2-D `[r, c]` cho `[r, c, D]` nhưng
-//! driver lưu `[r, c·D]`; `sample` cho vector `[n]` nhưng driver lưu `[n, 1]`.
+//! driver lưu `[r, c·D]`; embedding với idx vô hướng (đích `argmax`) cho `[D]`
+//! nhưng driver lưu `[1, D]` (checkpoint vẫn ghi `[D]`); `sample` cho vector
+//! `[n]` nhưng top_k khác 1 lưu `[n, 1]` (top_k = 1 lưu đúng shape, xem dưới).
 //! Vòng hạ theo dõi hạng này ([`SemRank`], [`track_semantic_ranks`]) và từ chối
 //! N-0043 chỗ shape lưu cho kết quả khác NumPy ([`reject_rank_mismatch`]):
 //! ghép cặp broadcast (`+ - * / == <`, minimum, maximum, masked_fill, axpy),
@@ -64,10 +60,10 @@
 //! khóa), idx hạng 3, và tên đổi hạng giữa các bước decode. Reduce, argmax,
 //! copy, cast, scale và unary chạy trên dạng lưu.
 //!
-//! Tensor 1-D: khai báo `i64[n]`/`i32[n]` chỉ dùng được làm `idx`
-//! của embedding (đích 2-D `[n, D]`, không phẳng), `target` của
-//! `cross_entropy` và tensor input/target nạp từ tok; op khác đọc tensor 1-D,
-//! hay tensor số thực 1-D, là N-0043. `l = cross_entropy(logits, target)` hạ
+//! Tensor 1-D: khai báo `i64[n]`/`i32[n]` (hay đích `sample` top_k = 1) chỉ dùng
+//! được làm `idx` của embedding (đích 2-D `[n, D]`, không phẳng), `target` của
+//! `cross_entropy`, token của `append` và tensor input/target nạp từ tok; op
+//! khác đọc tensor 1-D, hay tensor số thực 1-D, là N-0043. `l = cross_entropy(logits, target)` hạ
 //! với logits f32 `[n, C]`, target i64 `[n]`, đích f32 0-D; target không nạp
 //! từ tok điền `flat % C` như idx của embedding.
 //!
@@ -78,7 +74,8 @@
 //! `build_backward_for_step_typed` + `run_backward_chain` với seed ở phần tử
 //! đầu của loss và in dòng `grad <tên>: [...]` cho mỗi tensor của graph trừ
 //! loss và trừ tensor chỉ là toán hạng phụ không nhận đóng góp (idx, mask,
-//! cos, sin). Dạng gán `tên = backward(x)` giữ nguyên hành vi chối không hạ
+//! cos, sin). Loss không do phép nào của khối sinh ra (input, tham số, hằng)
+//! là N-0042. Dạng gán `tên = backward(x)` giữ nguyên hành vi chối không hạ
 //! của đường Assign. Seed là `loss_scale.unwrap_or(1.0)`:
 //! `loss_scale` là trường đã áp mặc định của `memory: TrainMemory { ... }`
 //! (mặc định 1.0) của chính khối đó, được chép vào `PlanConfig.loss_scale`;
@@ -129,9 +126,9 @@
 //! bước cuối của thân, đoạn sau), rồi `<output>: [...]` ở cuối. Khối infer không có `sequence` giữ đường hạ cũ.
 //!
 //! `sample(logits, T, 1, SEED)` (top_k = 1) là greedy ở mọi nơi: prepare chạy
-//! argmax trên logits một hàng thay cho kernel sample, `T` vẫn phải hợp lệ như
-//! với sample, dòng báo cáo giữ lời gọi sample của nguồn; logits nhiều hàng
-//! với top_k = 1 là N-0043.
+//! argmax trên logits một hàng thay cho kernel sample, đích `logits.shape[:-1]`
+//! (`[1]`; vô hướng khi logits là vector), `T` vẫn phải hợp lệ như với sample,
+//! dòng báo cáo giữ lời gọi nguồn; logits nhiều hàng với top_k = 1 là N-0043.
 //!
 //! Ép kiểu hạ được `tên = cast(x, dtype)` với đúng hai đối số,
 //! nguồn là tên tensor đã khai báo thuần và đích không đổi shape; dtype
@@ -164,8 +161,9 @@
 //! với `format: "tok"`, tensor `i64` 2-D
 //! trùng tên field `input`/`target` được nạp từ file qua
 //! `mll_core::data::read_tok` (input = tok[0..n-1], target = tok[1..n];
-//! không batch/epoch/shuffle ở phiên bản này); mọi tensor đầu vào còn lại
-//! được điền mẫu tất định theo vị trí như cũ và ghi rõ trong đầu ra.
+//! file dài hơn thì chia W khối, xem mục Bổ sung dưới; không shuffle); mọi
+//! tensor đầu vào còn lại được điền mẫu tất định theo vị trí và ghi rõ trong
+//! đầu ra.
 //! Dataset đã khai báo nhưng không được train block nào tham chiếu bị
 //! bỏ qua như hành vi cũ, để chương trình hiện hành không vỡ.
 //! Riêng tensor embedding idx không nạp từ tok được điền `flat % V`
@@ -307,24 +305,21 @@ impl DriverFailure {
         }
     }
 
-    /// Lỗi nội bộ của driver lúc chạy, không có mã riêng: N-0032.
+    /// Lỗi nội bộ của driver lúc chạy, không có mã riêng: ICE-0502 (pha
+    /// compile, trách nhiệm COMPILER); không mượn N-0032 của tính năng bộ nhớ.
     fn unregistered(headline: impl Into<String>, stops: bool) -> Self {
-        DriverFailure {
-            diagnostic: Diagnostic::new(
-                codes::consts::N_0032,
-                codes::consts::N_0032.prefix().responsibility(),
-                Phase::Compile,
-                headline,
-            ),
-            stops_session: stops,
-        }
+        DriverFailure::new(codes::consts::ICE_0502, headline, stops)
     }
 
-    /// Lỗi của planner: op chưa có đạo hàm là N-0042, còn lại là lời gọi mà
-    /// planner không nhận (N-0043).
+    /// Lỗi của planner: không dựng được backward (op chưa có đạo hàm, loss không do
+    /// phép nào sinh ra) là N-0042, còn lại là lời gọi mà planner không nhận
+    /// (N-0043).
     fn planner(e: &mll_core::plan::PlannerError) -> Self {
+        use mll_core::plan::PlannerError;
         let code = match e {
-            mll_core::plan::PlannerError::UnsupportedBackwardOp { .. } => codes::consts::N_0042,
+            PlannerError::UnsupportedBackwardOp { .. } | PlannerError::LossNotComputed { .. } => {
+                codes::consts::N_0042
+            }
             _ => codes::consts::N_0043,
         };
         DriverFailure::new(code, format!("planner failed: {e}"), false)
@@ -382,8 +377,13 @@ enum SemRank {
     /// Embedding với idx 2-D `[r, c]`: ngữ nghĩa `[r, c, D]`, lưu `[r, c·D]`
     /// (kể cả `c == 1`).
     Stacked { c: u64, d: u64 },
-    /// Kết quả `sample` (và giá trị tính từ nó): vector `[n]`, lưu `[n, 1]`.
+    /// Kết quả `sample` (và giá trị tính từ nó): vector `[n]`; top_k khác 1 thì
+    /// lưu `[n, 1]`, top_k = 1 thì lưu đúng `[1]`.
     Vector,
+    /// Embedding với idx vô hướng (và giá trị tính từ nó): vector `[n]` như
+    /// typeck, lưu `[1, n]`. Mọi phép coi nó như ma trận một hàng; chỉ
+    /// checkpoint mang shape `[n]`.
+    Row,
 }
 
 /// Một lần nạp tok đã phân giải ở lowering: file
@@ -566,6 +566,9 @@ struct LoweredProgram {
     /// Khởi tạo trọng số theo tên field (xem [`fill_weight_init`]);
     /// cũng là ứng viên tham số trong `weight_fields`.
     weight_inits: HashMap<String, mll_core::schema::WeightInit>,
+    /// Tên mang hạng [`SemRank::Row`] sau khối cuối: checkpoint ghi và đọc chúng
+    /// với shape `[n]`.
+    row_vectors: HashSet<String>,
     /// Cảnh báo dữ liệu thiếu phát hiện khi hạ; `run_program` in ra stderr khi
     /// chạy thành công.
     warnings: Vec<String>,
@@ -823,6 +826,8 @@ enum LoweredCall {
         seed: u64,
         rows: u64,
         cols: u64,
+        /// Hạng của đích: `logits.shape[:-1]` khi top_k = 1, còn lại 2.
+        dest_ndim: u8,
     },
     /// Copy tường minh: `dest = copy(src)` với src f32 2-D đã
     /// khai báo [R, C]; dest f32 cùng shape nên out_rows/out_cols là
@@ -3317,15 +3322,20 @@ fn decode_carry(
         .collect();
     // Phép kiểm hạng chạy một lượt theo hạng ở đầu thân, còn từ bước hai
     // tên đọc trước ghi mang giá trị bước trước ghi: hai hạng phải trùng.
+    // `Row` tính và lưu như ma trận một hàng nên không tính là đổi hạng.
     let [at_start, at_end] = body_ranks;
     for name in &read_first {
         let from = carry
             .iter()
             .find(|(head, _)| head == *name)
             .map_or(*name, |(_, tail)| tail.as_str());
-        if at_start.get(*name) != at_end.get(from) {
+        let rank = |ranks: &HashMap<String, SemRank>, name: &str| {
+            ranks.get(name).copied().filter(|r| *r != SemRank::Row)
+        };
+        if rank(at_start, name) != rank(at_end, from) {
             return Err(unsupported(format!(
-                "{name} changes rank inside the `repeat` body (an embedding with a 2-D idx is 3-D, a `sample` result is 1-D), so later steps would read it with the wrong shape"
+                "{name} changes rank inside the `repeat` body (an embedding with a 2-D idx is 3-D, a `sample` result is 1-D, an `argmax` result is 0-D), so later steps would read it with the wrong shape",
+                name = versions::display(name)
             )));
         }
     }
@@ -3819,18 +3829,34 @@ fn report_rows_cols(rows: u64, cols: u64, ndim: u8) -> (u64, u64) {
     if ndim == 1 { (1, rows) } else { (rows, cols) }
 }
 
+/// Shape trong file checkpoint của `name`: [`checkpoint_shape`], riêng tên
+/// trong `row_vectors` (lưu `[1, n]`) mang shape `[n]`.
+fn file_shape(
+    name: &str,
+    (rows, cols, ndim): (u64, u64, u8),
+    row_vectors: &HashSet<String>,
+) -> Vec<i64> {
+    if row_vectors.contains(name) {
+        vec![cols as i64]
+    } else {
+        checkpoint_shape(rows, cols, ndim)
+    }
+}
+
 /// Danh sách expected cho `load_matching`: mọi tensor trong bảng
 /// shapes tại prepare — gồm cả đích do lowering tự chèn — theo thứ tự
 /// `order` của prepare.
 fn checkpoint_expected(
     order: &[String],
     shapes: &HashMap<String, (u64, u64, DType, u8)>,
+    row_vectors: &HashSet<String>,
 ) -> Vec<(String, DType, Vec<i64>)> {
     order
         .iter()
         .filter_map(|name| {
             shapes.get(name).map(|&(rows, cols, dtype, ndim)| {
-                (name.clone(), dtype, checkpoint_shape(rows, cols, ndim))
+                let shape = file_shape(name, (rows, cols, ndim), row_vectors);
+                (name.clone(), dtype, shape)
             })
         })
         .collect()
@@ -3855,6 +3881,7 @@ fn first_offsets(plan: &StepPlan) -> HashMap<&str, usize> {
 fn checkpoint_tensors_from_arena<'a>(
     order: &'a [String],
     shapes: &HashMap<String, (u64, u64, DType, u8)>,
+    row_vectors: &HashSet<String>,
     plan: &StepPlan,
     arena: &'a [u8],
 ) -> Result<Vec<CheckpointView<'a>>, DriverFailure> {
@@ -3883,7 +3910,7 @@ fn checkpoint_tensors_from_arena<'a>(
         tensors.push(CheckpointView {
             name: versions::display(name),
             dtype,
-            shape: Cow::Owned(checkpoint_shape(rows, cols, ndim)),
+            shape: Cow::Owned(file_shape(name, (rows, cols, ndim), row_vectors)),
             data: Cow::Borrowed(data),
         });
     }
@@ -3969,6 +3996,21 @@ fn require_dest_shape_dtype(
     out_dtype: DType,
     out_ndim: u8,
 ) -> Result<(), DriverFailure> {
+    // Chỉ khác hạng (ví dụ `argmax` cho vô hướng, `sample` top_k = 1 cho `[1]`):
+    // `RxC` hai bên giống nhau nên in shape theo hạng.
+    if (existing_rows, existing_cols, existing_dtype) == (out_rows, out_cols, out_dtype)
+        && existing_ndim != out_ndim
+    {
+        return Err(DriverFailure::new(
+            codes::consts::U_0203,
+            format!(
+                "tensor {dest} already has shape {:?}; reassignment to shape {:?} changes its rank (use a new tensor name)",
+                checkpoint_shape(existing_rows, existing_cols, existing_ndim),
+                checkpoint_shape(out_rows, out_cols, out_ndim)
+            ),
+            false,
+        ));
+    }
     if (existing_rows, existing_cols, existing_dtype, existing_ndim)
         != (out_rows, out_cols, out_dtype, out_ndim)
     {
@@ -4044,10 +4086,14 @@ fn track_semantic_ranks(
                 } else {
                     *idx_ndim
                 };
-                (idx_rank == 2).then_some(SemRank::Stacked {
-                    c: *idx_cols,
-                    d: *weight_cols,
-                })
+                match idx_rank {
+                    0 => Some(SemRank::Row),
+                    2 => Some(SemRank::Stacked {
+                        c: *idx_cols,
+                        d: *weight_cols,
+                    }),
+                    _ => None,
+                }
             }
             LoweredCall::Binary {
                 lhs,
@@ -4081,10 +4127,17 @@ fn track_semantic_ranks(
                     c,
                     d: u64::try_from(*k).unwrap_or(0),
                 },
-                SemRank::Vector => SemRank::Vector,
+                SemRank::Vector | SemRank::Row => r,
             }),
-            LoweredCall::Sample { dest, logits, .. } => {
-                let keeps_declared = typed_fields.contains(&*versions::base(dest))
+            LoweredCall::Sample {
+                dest,
+                logits,
+                dest_ndim,
+                ..
+            } => {
+                // Đích vô hướng (top_k = 1 trên logits vector) không mang hạng.
+                let keeps_declared = *dest_ndim == 0
+                    || typed_fields.contains(&*versions::base(dest))
                     || matches!(rank(logits), Some(SemRank::Stacked { .. }));
                 (!keeps_declared).then_some(SemRank::Vector)
             }
@@ -4112,7 +4165,7 @@ fn pair_rank(
     b: Option<SemRank>,
     b_shape: (u64, u64),
 ) -> Option<SemRank> {
-    use SemRank::{Stacked, Vector};
+    use SemRank::{Row, Stacked, Vector};
     let (p, q) = (a_shape.1, b_shape.1);
     match (a, b) {
         (Some(Stacked { c: 1, d: 1 }), Some(other @ Stacked { .. })) => Some(other),
@@ -4132,6 +4185,8 @@ fn pair_rank(
         }),
         // Vector ghép ma trận chỉ lọt khi có một phần tử: đích là ma trận.
         (Some(Vector), Some(Vector)) => Some(Vector),
+        // Hai vector một hàng ra vector; ghép với ma trận thì đích là ma trận.
+        (Some(Row), Some(Row)) => Some(Row),
         _ => None,
     }
 }
@@ -4282,7 +4337,8 @@ fn reject_pair(
     // (hạng khác khai báo, hàng lưu, cột lưu).
     let side = |name: &str| -> Option<(Option<SemRank>, u64, u64)> {
         let t = declared.get(name)?;
-        match ranks.get(name).copied() {
+        // `Row` ghép cặp đúng như ma trận một hàng mà driver lưu.
+        match ranks.get(name).copied().filter(|r| *r != SemRank::Row) {
             Some(rank) => Some((Some(rank), t.rows, t.cols)),
             None => (t.ndim == 2).then_some((None, t.rows, t.cols)),
         }
@@ -4305,6 +4361,7 @@ fn reject_pair(
         (None, Some(SemRank::Stacked { c, .. })) => {
             (x.1 == 1 && (c == 1 || x.2 == 1)) || (y.1 == 1 && c == 1)
         }
+        (Some(SemRank::Row), _) | (_, Some(SemRank::Row)) => unreachable!("`side` đã lọc `Row`"),
         (Some(s), Some(t)) => s == t || s == unit || t == unit,
     };
     // masked_fill còn đòi x và mask cùng shape lưu (kernel không broadcast).
@@ -4580,7 +4637,19 @@ fn driver_failure_from_dispatch(e: DispatchError) -> DriverFailure {
                     format!("resource check failed: {re}"),
                     false,
                 ),
-                _ => DriverFailure::unregistered(format!("resource check failed: {re}"), false),
+                ResourceErrorKind::Budget(e) => match budget_error_code(&e.kind) {
+                    Some(code) => {
+                        DriverFailure::new(code, format!("resource check failed: {re}"), false)
+                    }
+                    None => {
+                        DriverFailure::unregistered(format!("resource check failed: {re}"), false)
+                    }
+                },
+                ResourceErrorKind::TotalOverflow { .. } => DriverFailure::new(
+                    codes::consts::R_0110,
+                    format!("resource check failed: {re}"),
+                    false,
+                ),
             }
         }
         DispatchError::KernelStatus {
@@ -4705,6 +4774,8 @@ struct PreparedPlan {
     train: Option<train::TrainPlan>,
     /// Khởi tạo trọng số theo tên field, chép từ lowering.
     weight_inits: HashMap<String, mll_core::schema::WeightInit>,
+    /// Tên checkpoint mang shape `[n]` thay vì `[1, n]` ([`SemRank::Row`]).
+    row_vectors: HashSet<String>,
 }
 
 impl PreparedPlan {
@@ -4940,18 +5011,23 @@ fn budget_failure(e: &mll_core::plan::BudgetError) -> DriverFailure {
         } => format!(" (needs at least {needed_bytes} bytes, budget {budget_bytes} bytes)"),
         _ => String::new(),
     };
-    use mll_core::plan::BudgetErrorKind;
-    let code = match &e.kind {
-        BudgetErrorKind::ExceedsBudget { .. }
-        | BudgetErrorKind::ExceedsPagedBudget { .. }
-        | BudgetErrorKind::TotalOverflow { .. } => codes::consts::R_0110,
-        // Giá trị trong `memory:` của chương trình.
-        BudgetErrorKind::InvalidConfig { .. } => codes::consts::U_0206,
-        BudgetErrorKind::Alignment(_) => {
-            return DriverFailure::unregistered(format!("budget check failed: {e}"), false);
-        }
+    let Some(code) = budget_error_code(&e.kind) else {
+        return DriverFailure::unregistered(format!("budget check failed: {e}"), false);
     };
     DriverFailure::new(code, format!("budget check failed: {e}{detail}"), false)
+}
+
+/// Mã của lỗi ngân sách: vượt/tràn tổng là R-0110, cấu hình sai trong
+/// `memory:` của chương trình là U-0206; alignment chưa có mã riêng.
+fn budget_error_code(kind: &mll_core::plan::BudgetErrorKind) -> Option<mll_core::diag::Code> {
+    use mll_core::plan::BudgetErrorKind;
+    match kind {
+        BudgetErrorKind::ExceedsBudget { .. }
+        | BudgetErrorKind::ExceedsPagedBudget { .. }
+        | BudgetErrorKind::TotalOverflow { .. } => Some(codes::consts::R_0110),
+        BudgetErrorKind::InvalidConfig { .. } => Some(codes::consts::U_0206),
+        BudgetErrorKind::Alignment(_) => None,
+    }
 }
 
 /// Số trang pool KV phải chứa: tổng số mục của mọi `block_table` khác
@@ -5591,12 +5667,23 @@ fn backward_layout(
     let loss = site.loss.as_str();
     // Chỉ op của khối đó: `axpy`, gán lại hay tensor của khối khác không vào đồ thị.
     let block = decode::segment(plan, site.ops.clone());
-    let (graph, backward, forward_names) = build_backward_for_step_typed(&block, loss, &is_float)
-        .map_err(|e| {
-        let op = e.call_id().and_then(|id| block.op_index_of(id));
-        let at = op.and_then(|op| site.op_spans.get(op.checked_sub(site.ops.start)? as usize));
-        DriverFailure::planner(&e).at(at.copied()).at(site.span)
-    })?;
+    let (graph, backward, forward_names) =
+        build_backward_for_step_typed(&block, loss, &is_float).map_err(|e| {
+            // Lowering đã đòi loss là tên khai báo, nên vắng trong đồ thị của khối
+            // nghĩa là không op nào đọc hay ghi nó: cũng là loss không do phép nào
+            // sinh ra.
+            use mll_core::plan::PlannerError;
+            let e = match e {
+                PlannerError::UnknownLossTensor { name }
+                | PlannerError::LossNotComputed { name } => PlannerError::LossNotComputed {
+                    name: versions::display(&name).into_owned(),
+                },
+                other => other,
+            };
+            let op = e.call_id().and_then(|id| block.op_index_of(id));
+            let at = op.and_then(|op| site.op_spans.get(op.checked_sub(site.ops.start)? as usize));
+            DriverFailure::planner(&e).at(at.copied()).at(site.span)
+        })?;
     let seed_id = forward_names
         .iter()
         .position(|n| n == loss)
@@ -5992,4 +6079,156 @@ fn append_dump(mut failure: DriverFailure, pool: &PagedPool) -> DriverFailure {
         format!("{}{dump}", failure.diagnostic.headline()),
     );
     failure
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DriverFailure, budget_failure, driver_failure_from_dispatch};
+    use mll_backend_cpu::dispatch::DispatchError;
+    use mll_core::codes;
+    use mll_core::diag::{Phase, Responsibility};
+    use mll_core::plan::{
+        AlignmentError, BudgetError, BudgetErrorKind, ResourceError, ResourceErrorKind,
+    };
+
+    fn resource_failure(kind: ResourceErrorKind) -> DriverFailure {
+        driver_failure_from_dispatch(DispatchError::Resource(ResourceError { kind }))
+    }
+
+    #[test]
+    fn unregistered_uses_ice_0502_compile_compiler() {
+        let failure = DriverFailure::unregistered("internal driver error", false);
+        assert_eq!(failure.diagnostic.code(), codes::consts::ICE_0502);
+        assert_eq!(failure.diagnostic.phase(), Phase::Compile);
+        assert_eq!(
+            failure.diagnostic.responsibility(),
+            Responsibility::Compiler
+        );
+        assert_eq!(failure.diagnostic.headline(), "internal driver error");
+        assert!(!failure.stops_session);
+    }
+
+    #[test]
+    fn resource_dispatch_budget_errors_map_to_registered_codes() {
+        let alignment = AlignmentError {
+            declared: 3,
+            backend: 64,
+            span: None,
+        };
+        let cases = [
+            (
+                ResourceErrorKind::Budget(BudgetError {
+                    kind: BudgetErrorKind::ExceedsBudget {
+                        needed_bytes: 10,
+                        budget_bytes: 5,
+                    },
+                }),
+                codes::consts::R_0110,
+                Responsibility::Hardware,
+            ),
+            (
+                ResourceErrorKind::Budget(BudgetError {
+                    kind: BudgetErrorKind::ExceedsPagedBudget {
+                        what: "KV pool",
+                        needed_bytes: 10,
+                        budget_bytes: 5,
+                    },
+                }),
+                codes::consts::R_0110,
+                Responsibility::Hardware,
+            ),
+            (
+                ResourceErrorKind::Budget(BudgetError {
+                    kind: BudgetErrorKind::TotalOverflow { field: "step" },
+                }),
+                codes::consts::R_0110,
+                Responsibility::Hardware,
+            ),
+            (
+                ResourceErrorKind::Budget(BudgetError {
+                    kind: BudgetErrorKind::InvalidConfig {
+                        detail: "budget must be greater than zero".into(),
+                    },
+                }),
+                codes::consts::U_0206,
+                Responsibility::User,
+            ),
+            (
+                ResourceErrorKind::Budget(BudgetError {
+                    kind: BudgetErrorKind::Alignment(alignment),
+                }),
+                codes::consts::ICE_0502,
+                Responsibility::Compiler,
+            ),
+        ];
+        for (kind, code, responsibility) in cases {
+            let re = ResourceError { kind };
+            let headline = format!("resource check failed: {re}");
+            let failure = resource_failure(re.kind);
+            assert_eq!(failure.diagnostic.code(), code, "{headline}");
+            assert_eq!(failure.diagnostic.phase(), Phase::Compile, "{headline}");
+            assert_eq!(
+                failure.diagnostic.responsibility(),
+                responsibility,
+                "{headline}"
+            );
+            assert_eq!(failure.diagnostic.headline(), headline);
+            assert!(!failure.stops_session);
+        }
+    }
+
+    #[test]
+    fn resource_dispatch_total_overflow_maps_r0110() {
+        let re = ResourceError {
+            kind: ResourceErrorKind::TotalOverflow { field: "overhead" },
+        };
+        let headline = format!("resource check failed: {re}");
+        let failure = resource_failure(re.kind);
+        assert_eq!(failure.diagnostic.code(), codes::consts::R_0110);
+        assert_eq!(failure.diagnostic.phase(), Phase::Compile);
+        assert_eq!(
+            failure.diagnostic.responsibility(),
+            Responsibility::Hardware
+        );
+        assert_eq!(failure.diagnostic.headline(), headline);
+        assert!(!failure.stops_session);
+    }
+
+    #[test]
+    fn budget_failure_keeps_r0110_detail_and_maps_alignment_to_ice() {
+        let exceeds = BudgetError {
+            kind: BudgetErrorKind::ExceedsBudget {
+                needed_bytes: 2048,
+                budget_bytes: 1024,
+            },
+        };
+        let failure = budget_failure(&exceeds);
+        assert_eq!(failure.diagnostic.code(), codes::consts::R_0110);
+        assert_eq!(
+            failure.diagnostic.headline(),
+            "budget check failed: memory plan exceeds declared budget (needs at least 2048 bytes, budget 1024 bytes)"
+        );
+
+        let invalid = BudgetError {
+            kind: BudgetErrorKind::InvalidConfig {
+                detail: "bad budget".into(),
+            },
+        };
+        assert_eq!(
+            budget_failure(&invalid).diagnostic.code(),
+            codes::consts::U_0206
+        );
+
+        let alignment = BudgetError {
+            kind: BudgetErrorKind::Alignment(AlignmentError {
+                declared: 3,
+                backend: 64,
+                span: None,
+            }),
+        };
+        assert_eq!(
+            budget_failure(&alignment).diagnostic.code(),
+            codes::consts::ICE_0502
+        );
+    }
 }

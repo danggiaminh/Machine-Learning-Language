@@ -3305,7 +3305,8 @@ pub unsafe fn dispatch_dense_attention_backward_checked(
 }
 
 /// Workspace của backward dense attention theo lane. Lane fast xin thêm vài
-/// hàng đệm so với ref (f32) để gom hàng; với ít hơn nó vẫn chạy đúng.
+/// hàng đệm so với ref (f32) để gom hàng. Dispatcher đòi đủ số byte này: ít hơn
+/// là `WorkspaceTooSmall`.
 /// # Safety
 /// Mọi descriptor trỏ struct hợp lệ suốt lời gọi; hàm chỉ đọc descriptor.
 #[allow(clippy::too_many_arguments)]
@@ -4252,15 +4253,31 @@ fn backward_flatten_contiguous(mut d: MllTensor, what: &str) -> Result<MllTensor
     Ok(d)
 }
 
+/// `t` dạng `[1, n]` thành `[n]` (cùng data, cùng stride cột); dạng khác giữ
+/// nguyên để kernel chối. Dùng cho embedding với idx vô hướng: binding toàn
+/// cục giữ đầu ra `[1, D]` còn kernel đòi `idx.shape + [D]` = `[D]`.
+fn squeeze_unit_row(mut t: MllTensor) -> MllTensor {
+    if t.ndim == 2 && t.shape[0] == 1 {
+        t.ndim = 1;
+        t.shape = [t.shape[1], 0, 0, 0, 0, 0, 0, 0];
+        t.stride = [t.stride[1], 0, 0, 0, 0, 0, 0, 0];
+    }
+    t
+}
+
 /// `grad_out` của embedding backward: kernel đòi `idx.shape + [D]`, binding
 /// toàn cục giữ đầu ra phẳng 2-D `[r, c·D]` liền (như forward ở
-/// [`run_step`]). Chuyển về 3-D `[r, c, D]`; descriptor đã đúng hạng giữ
-/// nguyên. Layout khác là lỗi cấu trúc.
+/// [`run_step`]). Chuyển về 3-D `[r, c, D]`, hay `[D]` khi idx vô hướng
+/// ([`squeeze_unit_row`]); descriptor đã đúng hạng giữ nguyên. Layout khác là
+/// lỗi cấu trúc.
 fn backward_embedding_grad_out(
     mut g: MllTensor,
     idx: &MllTensor,
     weight: &MllTensor,
 ) -> Result<MllTensor, DispatchError> {
+    if idx.ndim == 0 {
+        g = squeeze_unit_row(g);
+    }
     if g.ndim == idx.ndim + 1 {
         return Ok(g);
     }
@@ -7392,9 +7409,12 @@ unsafe fn run_embedding_segment(
         // embedding. Các vai trò 2-D sau đó không bị ảnh hưởng.
         let mut out = (ctx.tensor_desc)(&emb.out)?;
         // idx 1-D [n]: out 2-D [n, D] đã đúng idx.shape + [D],
-        // gửi nguyên descriptor, không chuyển hạng.
+        // gửi nguyên descriptor, không chuyển hạng. idx vô hướng: out
+        // [1, D] bỏ chiều hàng thành [D].
         let idx_1d = idx.ndim == 1 && out.ndim == 2;
-        if out.ndim != 3 && !idx_1d {
+        if idx.ndim == 0 {
+            out = squeeze_unit_row(out);
+        } else if out.ndim != 3 && !idx_1d {
             // Chuyển đổi chỉ hợp lệ cho binding phẳng 2-D liên tục
             // [idx_rows, idx_cols*D] stride [idx_cols*D, 1]:
             // binding tay khác layout/ndim phải lỗi typed thay vì bị
@@ -7588,9 +7608,16 @@ unsafe fn run_argmax_segment(
     // binding của từng tensor đúng thứ tự (&out, &x) của wrapper
     // checked; binding của đích argmax là scalar i64 0-D
     // (shape/stride rỗng) đi thẳng qua tensor_desc như đích reduce.
+    // Đích `sample` với top_k = 1 bind [1] hay [1, 1]: kernel đòi scalar nên
+    // descriptor được đưa về 0-D (cùng một phần tử).
     while let Some(argmax) = queue.take_at(op_index) {
         let x = (ctx.tensor_desc)(&argmax.x)?;
-        let out = (ctx.tensor_desc)(&argmax.out)?;
+        let mut out = (ctx.tensor_desc)(&argmax.out)?;
+        if out.shape.iter().take(out.ndim as usize).all(|&d| d == 1) {
+            out.shape = Default::default();
+            out.stride = Default::default();
+            out.ndim = 0;
+        }
         // SAFETY: điều kiện ở tài liệu hàm; descriptor do runner dựng
         // trên stack nên nằm ngoài arena/pool, workspace do caller cấp.
         unsafe {

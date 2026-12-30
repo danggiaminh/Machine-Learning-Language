@@ -364,11 +364,18 @@ static uint64_t cv_elem(const cv_conv *c, uint64_t raw, int *bad) {
  * n <= span của cả hai phía, đã kiểm ở bước 5. Hàng strided đi đường cũ từng phần tử.
  */
 
+/* 8 phần tử bf16 hoặc f16 mở rộng về f32, cùng mẫu bit với đường scalar. NaN phải bật bit quiet
+ * (cast.h, Quyết định (4)): _mm256_cvtph_ps tự bật, còn dịch 16 bit của bf16 giữ nguyên NaN báo
+ * hiệu nên OR thêm 0x00400000 vào các làn NaN. */
 static __m256 cv_widen8(const unsigned char *p, int32_t dt) {
     const uint16_t *h = (const uint16_t *)p;
     if (dt == MLL_BF16) {
         __m256i v = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)h));
-        return _mm256_castsi256_ps(_mm256_slli_epi32(v, 16));
+        __m256i bits = _mm256_slli_epi32(v, 16);
+        __m256i isnan = _mm256_cmpgt_epi32(_mm256_and_si256(bits, _mm256_set1_epi32(0x7FFFFFFF)),
+                                           _mm256_set1_epi32(0x7F800000));
+        __m256i quiet = _mm256_and_si256(isnan, _mm256_set1_epi32(0x00400000));
+        return _mm256_castsi256_ps(_mm256_or_si256(bits, quiet));
     }
     return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)h));
 }

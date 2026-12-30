@@ -1324,6 +1324,11 @@ pub enum PlannerError {
     UnknownLossTensor {
         name: String,
     },
+    /// `build_backward_for_step`: tensor loss không do phép nào của bước sinh
+    /// ra (đầu vào, tham số hay hằng), nên không có gì để vi phân.
+    LossNotComputed {
+        name: String,
+    },
     /// `build_backward_for_step`: lỗi của autodiff
     /// (`build_backward`/`verify_backward_order`) hoặc bất biến của
     /// builder (một tên tensor bị định nghĩa lần hai, layernorm không có
@@ -1469,6 +1474,7 @@ impl PlannerError {
             | PlannerError::DuplicateTensor { .. }
             | PlannerError::SizeOverflow { .. }
             | PlannerError::UnknownLossTensor { .. }
+            | PlannerError::LossNotComputed { .. }
             | PlannerError::BackwardBuild { .. } => None,
         }
     }
@@ -1547,6 +1553,7 @@ impl fmt::Display for PlannerError {
             | PlannerError::UnknownPagedKvWriteTensor { .. } => self.fmt_paged(f),
             PlannerError::UnsupportedBackwardOp { .. }
             | PlannerError::UnknownLossTensor { .. }
+            | PlannerError::LossNotComputed { .. }
             | PlannerError::BackwardBuild { .. } => self.fmt_backward(f),
         }
     }
@@ -1903,6 +1910,12 @@ impl PlannerError {
             }
             PlannerError::UnknownLossTensor { name } => {
                 write!(f, "backward loss tensor {name} is not in the plan tensors")
+            }
+            PlannerError::LossNotComputed { name } => {
+                write!(
+                    f,
+                    "backward loss tensor {name} is not computed by any operation (it is an input, a parameter or a constant), so there is nothing to differentiate"
+                )
             }
             PlannerError::BackwardBuild { detail } => {
                 write!(f, "backward build failed: {detail}")
@@ -7392,17 +7405,54 @@ fn check_reduce_liveness(
     Ok(())
 }
 
-/// Closeout liveness của mọi loại op trừ matmul, chạy sau mọi validator và
-/// trước khi xếp offset. Thứ tự gọi quyết định lỗi nào được trả khi nhiều lời
-/// gọi cùng sai; không đổi chỗ.
+/// Matmul closeout tương tự: cả a, b và out phải sống tại op_index. Tên
+/// thiếu dùng cùng lỗi `UnknownTensor` như `validate_matmul_call`. Bản copy
+/// tổng hợp do planner chèn có `def`/`last` phủ đúng các call dùng nó (bản
+/// dùng chung lấy min/max op_index của các call, bản riêng lấy op_index của
+/// call), nên không cần kiểm thêm liveness của copy; nguồn copy đã được kiểm
+/// ở đây trên tensor gốc.
+fn check_matmul_liveness(
+    by_name: &HashMap<&str, &TensorSpec>,
+    matmuls: &[MatmulCallSpec],
+) -> PlannerResult<()> {
+    for call in matmuls {
+        for (operand, spec) in [
+            (CopyOperand::A, &call.a),
+            (CopyOperand::B, &call.b),
+            (CopyOperand::Out, &call.out),
+        ] {
+            let Some(found) = by_name.get(spec.tensor.as_str()) else {
+                return Err(PlannerError::UnknownTensor {
+                    call_id: call.id.clone(),
+                    operand,
+                    name: spec.tensor.clone(),
+                });
+            };
+            if !(found.def <= call.op_index && call.op_index <= found.last) {
+                return Err(PlannerError::MatmulShape {
+                    call_id: call.id.clone(),
+                    detail: format!(
+                        "operand {operand:?} tensor {} live range [{}, {}] does not cover op_index {}",
+                        spec.tensor, found.def, found.last, call.op_index
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Closeout liveness của mọi loại op, chạy sau mọi validator và trước khi xếp
+/// offset. Thứ tự gọi quyết định lỗi nào được trả khi nhiều lời gọi cùng sai;
+/// không đổi chỗ. Matmul kiểm cuối để lỗi của loại op khác vẫn thắng như cũ.
 fn check_call_liveness(
     by_name: &HashMap<&str, &TensorSpec>,
     calls: &PlanCalls<'_>,
 ) -> PlannerResult<()> {
     // Phân rã đủ 20 trường, không dùng `..`: quên kiểm một loại op ở đây là
-    // lỗi biên dịch. Liveness của matmul do verifier kiểm (`MatmulLiveRange`).
+    // lỗi biên dịch.
     let PlanCalls {
-        matmuls: _,
+        matmuls,
         binaries,
         unaries,
         compares,
@@ -7442,6 +7492,7 @@ fn check_call_liveness(
     check_paged_attn_liveness(by_name, attns)?;
     check_paged_kv_write_liveness(by_name, kv_writes)?;
     check_reduce_liveness(by_name, reduces)?;
+    check_matmul_liveness(by_name, matmuls)?;
     Ok(())
 }
 
@@ -8572,7 +8623,9 @@ pub fn build_backward_for_step(
 ///
 /// Lỗi:
 /// - [`PlannerError::UnknownLossTensor`]: `loss_tensor` không có trong
-///   `plan.tensors`, hoặc có nhưng không được cấp id.
+///   `plan.tensors`.
+/// - [`PlannerError::LossNotComputed`]: `loss_tensor` không do effective op nào
+///   sinh ra: đầu vào, tham số hay hằng, kể cả khi không op nào đọc nó.
 /// - [`PlannerError::UnsupportedBackwardOp`]: axpy ở bất kỳ đâu
 ///   (`axpy_inplace`, báo tại axpy đầu tiên theo lịch); loss là lá hằng
 ///   (`non_differentiable_loss`, `call_id` của op sinh ra nó); hoặc một
@@ -8619,8 +8672,14 @@ pub fn build_backward_for_step_typed(
     if let Some(&call_id) = builder.constants.get(loss_tensor) {
         return Err(unsupported_backward_op(call_id, "non_differentiable_loss"));
     }
-    let Some(loss_id) = builder.by_name.get(loss_tensor).copied() else {
-        return Err(PlannerError::UnknownLossTensor {
+    // Lá (không op nào sinh ra) không lan truyền gradient về đâu cả.
+    let Some(loss_id) = builder
+        .by_name
+        .get(loss_tensor)
+        .copied()
+        .filter(|&id| builder.graph.producer(id).is_some())
+    else {
+        return Err(PlannerError::LossNotComputed {
             name: loss_tensor.to_string(),
         });
     };

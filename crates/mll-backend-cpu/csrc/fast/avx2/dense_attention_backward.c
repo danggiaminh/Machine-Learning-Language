@@ -3,9 +3,11 @@
  * đường nhanh của mll_dense_attention_backward (g6/dense_attention_bwd.h,
  * mục "Đường nhanh").
  *
- * Cùng chữ ký DPS và cùng workspace với ref: hàm _workspace gọi thẳng hàm
- * ref, thân vector dùng đúng bố cục của ref với f32 (acc_k, acc_v, cache S,
- * cache D; không có đoạn acc_q vì đoạn đó chỉ có với bf16/f16).
+ * Cùng chữ ký DPS với ref; cổng đòi đúng need của ref và thân vector dùng đúng
+ * bố cục của ref với f32 (acc_k, acc_v, cache S, cache D; không có đoạn acc_q
+ * vì đoạn đó chỉ có với bf16/f16). Riêng _avx2_workspace xin thêm 7 hàng đệm
+ * (cache S, cache D) để gom hàng; phần sau need chỉ được ghi khi không giao
+ * tensor nào.
  *
  * Cổng (fdb_gate) chép các bước kiểm 1-12 của ref (g6/dense_attention_bwd.c,
  * đổi tiền tố dab_ thành fdb_) rồi đòi thêm phạm vi của thân vector: dtype
@@ -361,10 +363,13 @@ static size_t fdb_ws_need_f32(int64_t span_k, int64_t span_v, int64_t S, int64_t
 /*
  * Cổng của thân vector. Trả 1 khi bảy bản chụp qua mọi bước kiểm 1-12 của
  * ref (nên ref cũng trả MLL_OK) và thuộc phạm vi thân vector; trả 0 thì
- * caller giao cả lời gọi cho ref. Không ghi byte nào ngoài *p.
+ * caller giao cả lời gọi cho ref. Không ghi byte nào ngoài *p và *usable.
+ * Khi trả 1, *usable là số byte đầu của ws mà thân vector được ghi: ws_bytes,
+ * cắt trước tensor đầu tiên nằm sau need byte đầu (luôn >= need). Bước 12 như
+ * ref chỉ kiểm need byte đầu, còn gom hàng ghi quá need (fdb_block_rows).
  */
 static int fdb_gate(const mll_tensor **t, double scale, const void *ws, size_t ws_bytes,
-                    fdb_plan *p) {
+                    fdb_plan *p, size_t *usable) {
     uintptr_t lo[7] = {0};
     uintptr_t hi[7] = {0};
     size_t need;
@@ -421,8 +426,12 @@ static int fdb_gate(const mll_tensor **t, double scale, const void *ws, size_t w
             return 0;
         }
         whi = wlo + need;
+        *usable = ws_bytes;
         for (i = 0; i < 7; ++i) {
             if (mll_ranges_overlap(wlo, whi, lo[i], hi[i])) return 0;
+            /* Không giao [wlo, whi) và không rỗng: nằm hẳn trước wlo hoặc từ
+             * whi trở lên; chỉ tensor phía trên chặn được hàng đệm thêm. */
+            if (lo[i] >= whi && lo[i] - wlo < *usable) *usable = (size_t)(lo[i] - wlo);
         }
     }
     return 1;
@@ -733,9 +742,10 @@ static void fdb_block(const fdb_slice *c, int64_t ii, int64_t n) {
     }
 }
 
-/* Số hàng gom được trong ws_bytes. Gom đổi thứ tự (hàng, j) nên chỉ an toàn
- * khi hai j khác nhau không chung ô acc_k, acc_v (k, v không broadcast theo
- * hàng). */
+/* Số hàng gom được trong ws_bytes (phần ws thân vector được ghi, *usable của
+ * fdb_gate): rows hàng đệm chiếm need + (rows - 1) * row byte đầu. Gom đổi thứ
+ * tự (hàng, j) nên chỉ an toàn khi hai j khác nhau không chung ô acc_k, acc_v
+ * (k, v không broadcast theo hàng). */
 static int64_t fdb_block_rows(const fdb_plan *p, size_t ws_bytes, int64_t sk0, int64_t sv0) {
     const size_t need = fdb_ws_need_f32(p->span_k, p->span_v, p->S, p->D);
     const size_t row = fdb_segment(p->S, sizeof(float)) + fdb_segment(p->D, sizeof(float));
@@ -945,6 +955,7 @@ MLL_API mll_status mll_dense_attention_backward_avx2(const mll_tensor *grad_q,
     const mll_tensor *in[7] = {grad_q, grad_k, grad_v, grad_out, q, k, v};
     const mll_tensor *t[7];
     fdb_plan p;
+    size_t usable = 0;
     int i;
 
     for (i = 0; i < 7; ++i) {
@@ -955,12 +966,12 @@ MLL_API mll_status mll_dense_attention_backward_avx2(const mll_tensor *grad_q,
             t[i] = NULL;
         }
     }
-    if (!fdb_gate(t, scale, ws, ws_bytes, &p)) {
+    if (!fdb_gate(t, scale, ws, ws_bytes, &p, &usable)) {
         /* Ngoài phạm vi thân vector hoặc mô tả lỗi: ref quyết định mã và
          * byte ghi, trên đúng các bản chụp mà cổng đã xem. */
         return mll_dense_attention_backward(t[0], t[1], t[2], t[3], t[4], t[5], t[6], scale,
                                             is_causal, ws, ws_bytes);
     }
-    fdb_run(&p, t, is_causal, ws, ws_bytes);
+    fdb_run(&p, t, is_causal, ws, usable);
     return MLL_OK;
 }

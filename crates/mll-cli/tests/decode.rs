@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use mll_core::checkpoint::{CheckpointTensor, write_checkpoint};
+use mll_core::checkpoint::{CheckpointTensor, read_checkpoint, write_checkpoint};
 use mll_core::data::write_tok;
 use mll_core::dtype::DType;
 
@@ -348,6 +348,63 @@ fn sample_top_k_one_outside_sequence_equals_argmax() {
     let argmax = snapshot_ints(&stdout, "next = argmax(lg)");
     assert_eq!(argmax, vec![6], "{stdout:?}");
     assert_eq!(sampled, argmax);
+}
+
+#[test]
+fn sample_top_k_one_then_embedding_runs_in_both_lanes() {
+    // lg f32[1,4] mẫu [1,2,3,4] -> argmax phẳng 3; w f32[4,2] mẫu
+    // hàng 3 = [7,8]; đích sample top_k=1 là i64 `[1]` và làm idx 1-D
+    // cho embedding phải chạy ở cả ref lẫn fast (C-1).
+    let src = "infer T {\n    can_fail: true\n    lg: f32[1, 4]\n    w: f32[4, 2]\n    y = sample(lg, 1.0, 1, 42)\n    z = embedding(y, w)\n}\n";
+    let mut stdout_ref = String::new();
+    for lane in ["ref", "fast"] {
+        let dir = CaseDir::new(&format!("k1_embed_{lane}"));
+        let env = [("MLL_KERNEL_PATH", lane)];
+        let (code, stdout, stderr) = run_in(&dir, "s.mll", src, &[], &env);
+        assert_eq!(code, 0, "{lane}: stdout={stdout:?} stderr={stderr:?}");
+        assert!(!stderr.contains("N-0032"), "{lane}: {stderr:?}");
+        assert!(
+            stdout.contains("y = sample(lg, 1, 1, 42): [3]"),
+            "{lane}: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("z = embedding(y, w): [7.0 8.0]"),
+            "{lane}: {stdout:?}"
+        );
+        if lane == "ref" {
+            stdout_ref = stdout;
+        } else {
+            assert_eq!(stdout, stdout_ref, "fast lane phải giống ref");
+        }
+    }
+}
+
+#[test]
+fn sample_top_k_one_dest_checkpoint_is_one_element_vector() {
+    // Đích sample top_k=1 trên logits `[1, C]` là i64 `[1]`
+    // (`logits.shape[:-1]` như typeck), đích argmax là vô hướng: report in
+    // `[3]` và `3`, checkpoint lưu shape [1] và [], cùng byte dữ liệu.
+    let dir = CaseDir::new("k1_ckpt");
+    let src = "train T on C {\n    can_fail: true\n    lg: f32[1, 4]\n    y = sample(lg, 1.0, 1, 42)\n    a = argmax(lg)\n    save_checkpoint(\"s.ckpt\", y, a)\n}\n";
+    let (code, stdout, stderr) = run_in(&dir, "s.mll", src, &[], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(
+        stdout.contains("y = sample(lg, 1, 1, 42): [3]"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("a = argmax(lg): 3"), "{stdout:?}");
+    assert!(
+        stdout.contains("checkpoint saved (s.ckpt, 2 tensors)"),
+        "{stdout:?}"
+    );
+    let tensors = read_checkpoint(&dir.path("s.ckpt")).expect("đọc s.ckpt");
+    let y = tensors.iter().find(|t| t.name == "y").expect("tensor y");
+    let a = tensors.iter().find(|t| t.name == "a").expect("tensor a");
+    for (t, shape) in [(y, &[1_i64][..]), (a, &[][..])] {
+        assert_eq!(t.dtype, DType::I64, "{}", t.name);
+        assert_eq!(t.shape, shape, "{}", t.name);
+        assert_eq!(t.data, 3_i64.to_le_bytes(), "{}", t.name);
+    }
 }
 
 // ---------------------------------------------------------------------------

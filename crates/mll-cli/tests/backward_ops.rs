@@ -415,3 +415,36 @@ train TinyLM on Corpus {\n    can_fail: true\n    memory: TrainMemory {\n       
     assert!(stdout.contains("y = t + t: ["), "{stdout:.200}");
     assert!(!stderr.contains("R-0110"), "{stderr:?}");
 }
+
+// Loss là đầu vào (không op nào sinh ra): N-0042 tại dòng backward, không chạy.
+const BWD_INPUT_LOSS: &str =
+    "train T on C {\n    can_fail: true\n    l: f32[1, 1]\n    y = l * l\n    backward(l)\n}\n";
+
+// Biến thể có optimizer: cùng lỗi với tên `a`, span dòng 8.
+const BWD_INPUT_OPT: &str = "train T on C {\n    can_fail: true\n    optimizer: AdamW { lr: 0.1, weight_decay: 0.0 }\n    a: f32[1, 1]\n    w: f32[2, 2] = ones()\n    x = w * a\n    s = sum(x)\n    backward(a)\n}\n";
+
+#[test]
+fn backward_on_input_loss_is_n0042_at_backward_span() {
+    let (code, stdout, stderr) = run_program(BWD_INPUT_LOSS, &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "không được in output: {stdout:?}");
+    assert!(
+        stderr.contains("N-0042: planner failed: backward loss tensor l is not computed by any operation (it is an input, a parameter or a constant), so there is nothing to differentiate"),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("span: 5:5"), "{stderr:?}");
+}
+
+#[test]
+fn backward_on_input_with_optimizer_names_the_input_at_span_8_5() {
+    let (code, stdout, stderr) = run_program(BWD_INPUT_OPT, &[]);
+    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty(), "không được in output: {stdout:?}");
+    assert!(
+        stderr.contains(
+            "N-0042: planner failed: backward loss tensor a is not computed by any operation"
+        ),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("span: 8:5"), "{stderr:?}");
+}

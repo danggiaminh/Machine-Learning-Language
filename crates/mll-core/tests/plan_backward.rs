@@ -2134,3 +2134,31 @@ fn matmul_autocast_off_loss_path_builds_ok() {
     assert_eq!(backward.steps.len(), 1);
     assert!(matches!(backward.steps[0].op, ForwardOp::Silu { .. }));
 }
+
+/// Loss là đầu vào (không op nào sinh ra) thì builder chối bằng LossNotComputed,
+/// không dựng graph rỗng. Plan: `l` là đầu vào, `y = l * l`.
+#[test]
+fn loss_that_is_an_input_is_loss_not_computed() {
+    let tensors = vec![TensorSpec::new("l", 4, 0, 1), TensorSpec::new("y", 4, 1, 1)];
+    let mul = BinaryCallSpec {
+        id: "mul1".to_string(),
+        op_index: 1,
+        op: BinaryOpKind::Mul,
+        a: binary_operand("l", 1, 1),
+        b: binary_operand("l", 1, 1),
+        out: binary_operand("y", 1, 1),
+    };
+    let plan = plan_step_calls(
+        &input(KernelPath::Ref),
+        &tensors,
+        &PlanCalls {
+            binaries: &[mul],
+            ..Default::default()
+        },
+    )
+    .expect("plan binary mul phải Ok");
+    match build_backward_for_step(&plan, "l") {
+        Err(PlannerError::LossNotComputed { name }) => assert_eq!(name, "l"),
+        other => panic!("phải LossNotComputed, nhận {:?}", other.map(|_| ())),
+    }
+}

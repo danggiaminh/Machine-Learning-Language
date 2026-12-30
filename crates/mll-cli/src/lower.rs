@@ -307,6 +307,7 @@ impl<'a> Lowering<'a> {
                     &mut self.declared,
                     &mut self.calls,
                     &mut self.vocabs,
+                    &self.ranks,
                 )?;
             }
             Stmt::AssignPair { targets, value, .. } => {
@@ -494,8 +495,17 @@ impl<'a> Lowering<'a> {
         let mut every: Option<u64> = None;
         for arg in &args[1..] {
             match &arg.kind {
-                // Cổng kiểm đã bảo đảm đây là `every` với số nguyên từ 1.
-                ExprKind::Named { value, .. } => {
+                // Chỉ `save_checkpoint` nhận đối số có tên (`every: N`);
+                // `load_checkpoint` từ chối mọi Named ở cả typeck lẫn đây để
+                // hợp đồng AST/API chặt dù parser nguồn hiện không sinh ra.
+                ExprKind::Named { name, value } => {
+                    if callee_name != "save_checkpoint" {
+                        return Err(unsupported(format!(
+                            "{callee_name} has no option `{}`; only `save_checkpoint` supports `every: N`",
+                            name.name
+                        )));
+                    }
+                    // Cổng kiểm đã bảo đảm đây là `every` với số nguyên từ 1.
                     every = u64::try_from(parse_int_arg(value, "save_checkpoint every")?).ok();
                 }
                 _ => names.push(expr_name(arg)?),
@@ -661,6 +671,12 @@ impl<'a> Lowering<'a> {
             epochs,
             weight_fields: self.weight_fields,
             weight_inits: self.weight_inits,
+            row_vectors: self
+                .ranks
+                .into_iter()
+                .filter(|&(_, rank)| rank == SemRank::Row)
+                .map(|(name, _)| name)
+                .collect(),
         })
     }
 
@@ -1037,11 +1053,12 @@ fn lower_assign(
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
     vocabs: &mut IndexVocabs,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     let dest = expr_name(target)?;
     if let ExprKind::Call { callee, args } = &value.kind {
         let callee_name = expr_name(callee)?;
-        return lower_call(&callee_name, dest, args, declared, calls, vocabs);
+        return lower_call(&callee_name, dest, args, declared, calls, vocabs, ranks);
     }
     lower_operator(dest, value, declared, calls)
 }
@@ -1055,6 +1072,7 @@ fn lower_call(
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
     vocabs: &mut IndexVocabs,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     match callee_name {
         "cast" => lower_cast(dest, args, declared, calls),
@@ -1069,7 +1087,7 @@ fn lower_call(
         "masked_fill" => lower_masked_fill(dest, args, declared, calls),
         "rope" => lower_rope(dest, args, declared, calls),
         "dense_attention" => lower_dense_attention(dest, args, declared, calls),
-        "sample" => lower_sample(dest, args, declared, calls),
+        "sample" => lower_sample(dest, args, declared, calls, ranks),
         "copy" => lower_copy(dest, args, declared, calls),
         "paged_attention" => lower_paged_attention(dest, args, declared, calls),
         "scale" => lower_scalar(
@@ -1501,12 +1519,15 @@ fn lower_argmax(
 
 /// Embedding dạng hàm:
 /// `dest = embedding(idx, weight)` đúng 2 đối số tên thuần đã khai báo; idx
-/// phải là tensor 2-D khai báo i32 hoặc i64 (planner nhận idx elem {4, 8}),
-/// weight phải 2-D f32 `[V, D]`. Đích mới nhận f32 `[idx_rows, idx_cols * D]`;
-/// đích đã khai báo phải là f32 2-D cùng shape đó (tam chốt kể cả ndim, nên
-/// đích scalar bị từ chối). `dest == idx`/`dest == weight` được hạ xuống và bị
-/// chặn ở lowering bằng cùng chốt shape/dtype (idx i32 khác f32; weight f32 thì
-/// shape lệch) — verifier out∩idx/out∩weight (ICE-0501) là lớp chắn độc lập.
+/// phải là tensor 0-D, 1-D hoặc 2-D khai báo i32 hoặc i64 (planner nhận idx
+/// elem {4, 8}), weight phải 2-D f32 `[V, D]`. idx 0-D (đích argmax) cho đích
+/// vector `[D]` lưu `[1, D]` ([`SemRank::Row`]); idx 1-D `[n]` (kể cả đích
+/// `sample(..., top_k=1)`) cho `[n, D]`; idx 2-D `[r, c]` cho `[r, c * D]`.
+/// Đích đã khai báo phải là f32 2-D cùng
+/// shape đó (tam chốt kể cả ndim, nên đích scalar bị từ chối). `dest ==
+/// idx`/`dest == weight` được hạ xuống và bị chặn ở lowering bằng cùng chốt
+/// shape/dtype (idx i32 khác f32; weight f32 thì shape lệch) — verifier
+/// out∩idx/out∩weight (ICE-0501) là lớp chắn độc lập.
 fn lower_embedding(
     dest: String,
     args: &[Expr],
@@ -1531,10 +1552,11 @@ fn lower_embedding(
             "embedding idx {idx_name} must be i32 or i64 (found {idx_dtype:?}; f32 idx is not an index tensor)"
         )));
     }
-    // idx 1-D `[n]` là (n, 1): đích 2-D [n, D], không phẳng.
-    if idx_ndim != 1 && idx_ndim != 2 {
+    // idx 1-D `[n]` là (n, 1): đích 2-D [n, D], không phẳng. idx 0-D (argmax,
+    // field `i64[]`) cũng là (1, 1): đích lưu [1, D], ngữ nghĩa [D].
+    if idx_ndim != 0 && idx_ndim != 1 && idx_ndim != 2 {
         return Err(unsupported(format!(
-            "embedding idx {idx_name} must be a 1-D or 2-D tensor (found ndim {idx_ndim})"
+            "embedding idx {idx_name} must be a 0-D, 1-D or 2-D tensor (found ndim {idx_ndim})"
         )));
     }
     let wt = declared
@@ -2038,15 +2060,18 @@ fn lower_dense_attention(
 /// TEMPERATURE qua `parse_scalar_alpha` (lỗi giữ nguyên unsupported của helper;
 /// miền <= 0 do planner chặn typed ở prepare); TOP_K qua `parse_int_arg` (giữ
 /// nguyên giá trị có dấu để planner chặn miền âm); SEED qua `parse_sample_seed`
-/// (u64 thô). Đích mới nhận i64 `[R, 1]`; đích đã khai báo phải là i64 2-D cùng
-/// shape đó kể cả ndim (đích `i64[]` scalar -> U-0203 vì out của sample là
-/// `[R, 1]`, không phải scalar như argmax). `dest == logits` luôn lệch
-/// dtype/shape ở tam chốt này -> U-0203.
+/// (u64 thô). `top_k = 1` là greedy: prepare hạ thành argmax trên logits một
+/// hàng, đích i64 đúng `logits.shape[:-1]` như typeck: `[1]` cho logits `[1, C]`,
+/// vô hướng cho logits vector ([`SemRank::Row`]), `[1, 1]` cho embedding xếp
+/// chồng `[1, 1, D]`. Các `top_k` khác nhận i64 `[R, 1]` ndim 2. Đích đã khai
+/// báo phải là i64 đúng shape/ndim đó (khác -> U-0203). `dest == logits` luôn
+/// lệch dtype/shape ở tam chốt này -> U-0203.
 fn lower_sample(
     dest: String,
     args: &[Expr],
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     if args.len() != 4 {
         return Err(unsupported(format!(
@@ -2076,6 +2101,12 @@ fn lower_sample(
             "sample with top_k = 1 lowers to argmax, which needs logits {logits_name} with exactly one row (found {rows} rows)"
         )));
     }
+    let dest_ndim = match (top_k, ranks.get(&logits_name)) {
+        (1, Some(SemRank::Row | SemRank::Vector)) => 0,
+        (1, Some(SemRank::Stacked { .. })) => 2,
+        (1, None) => 1,
+        _ => 2,
+    };
     if let Some(existing) = declared.get(&dest) {
         require_dest_shape_dtype(
             &dest,
@@ -2086,7 +2117,7 @@ fn lower_sample(
             rows,
             1,
             DType::I64,
-            2,
+            dest_ndim,
         )?;
     }
     calls.push(LoweredCall::Sample {
@@ -2097,6 +2128,7 @@ fn lower_sample(
         seed,
         rows,
         cols,
+        dest_ndim,
     });
     declared.insert(
         dest,
@@ -2104,7 +2136,7 @@ fn lower_sample(
             rows,
             cols: 1,
             dtype: DType::I64,
-            ndim: 2,
+            ndim: dest_ndim,
         },
     );
     Ok(())
@@ -2741,7 +2773,8 @@ fn lower_compare(
     Ok(())
 }
 
-/// Op từng phần tử của toán tử `+`, `-`, `*`, `/`; toán tử khác chưa hạ được.
+/// Op từng phần tử của toán tử `+`, `-`, `*`, `/`; so sánh `==`/`<` hạ ở
+/// nhánh riêng, toán tử khác chưa hạ được.
 fn elementwise_op(ast_op: mll_core::ast::BinOp) -> Result<BinaryOpKind, DriverFailure> {
     match ast_op {
         mll_core::ast::BinOp::Add => Ok(BinaryOpKind::Add),
@@ -2749,7 +2782,7 @@ fn elementwise_op(ast_op: mll_core::ast::BinOp) -> Result<BinaryOpKind, DriverFa
         mll_core::ast::BinOp::Mul => Ok(BinaryOpKind::Mul),
         mll_core::ast::BinOp::Div => Ok(BinaryOpKind::Div),
         _ => Err(unsupported(
-            "only `name = a <op> b` assignments with `+`, `-`, `*`, `/`, `@` are lowered",
+            "only `name = a <op> b` assignments with `+`, `-`, `*`, `/`, `@` and comparisons `==`, `<` are lowered",
         )),
     }
 }
@@ -3028,4 +3061,73 @@ fn lower_paged_kv_write(
         cache: None,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use mll_core::ast::{Expr, ExprKind, Ident, InferDecl, Item, Program, Stmt};
+    use mll_core::lexer::Span;
+
+    use super::lower_program;
+
+    const Z: Span = Span {
+        start: 0,
+        end: 0,
+        line: 1,
+        col: 1,
+    };
+
+    #[test]
+    fn load_checkpoint_named_option_rejected_in_lowering() {
+        // Parser nguồn không sinh Named cho load_checkpoint; dựng AST trực
+        // tiếp để khóa cổng lowering độc lập với typeck (C-5).
+        let call = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Name("load_checkpoint".to_string()),
+                    span: Z,
+                }),
+                args: vec![
+                    Expr {
+                        kind: ExprKind::Str("p.ckpt".to_string()),
+                        span: Z,
+                    },
+                    Expr {
+                        kind: ExprKind::Named {
+                            name: Ident {
+                                name: "every".to_string(),
+                                span: Z,
+                            },
+                            value: Box::new(Expr {
+                                kind: ExprKind::Int(5),
+                                span: Z,
+                            }),
+                        },
+                        span: Z,
+                    },
+                ],
+            },
+            span: Z,
+        };
+        let program = Program {
+            items: vec![Item::Infer(InferDecl {
+                model: Ident {
+                    name: "M".to_string(),
+                    span: Z,
+                },
+                body: vec![Stmt::Expr(call)],
+                span: Z,
+            })],
+        };
+        let err = lower_program(&program, std::path::Path::new("x.mll"), &[])
+            .expect_err("load_checkpoint với Named phải lỗi ở lowering");
+        assert_eq!(err.diagnostic.code().to_string(), "N-0043");
+        assert!(
+            err.diagnostic
+                .headline()
+                .contains("load_checkpoint has no option `every`"),
+            "{}",
+            err.diagnostic.headline()
+        );
+    }
 }
