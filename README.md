@@ -240,6 +240,7 @@ Lỗi trong chương trình `.mll` in mã ở dòng đầu và vị trí ở tr�
 - `MLL_THREADS=N`: số luồng (1 là đơn luồng). Không đặt thì nhân ma trận ở làn `fast` dùng mọi lõi vật lý, các phép `+ - * /` trên tensor từ 65536 phần tử dùng mọi luồng logic.
 - `MLL_KERNEL_PATH=ref|fast|gpu`: chọn làn kernel. Không đặt thì chạy `fast`, hoặc `ref` nếu CPU thiếu AVX2, FMA hay F16C. `ref` là làn chuẩn bit. `fast` dùng AVX2, FMA và F16C, `gpu` đưa matmul lớn lên GPU; kết quả của hai làn này chỉ nằm trong dung sai so với `ref`. Cần kết quả trùng bit giữa các máy thì đặt `MLL_KERNEL_PATH=ref` và dùng cùng bản glibc, vì làn `ref` gọi hàm toán của libm.
 - `MLL_VULKAN_DIR`: thư mục chứa `libvulkan.so.1`, dùng lúc build. Không đặt thì hỏi `ldconfig`.
+- `MLL_CODEGEN=off|cranelift|llvm`: sinh mã lúc chạy cho làn `fast`, xem [Sinh mã (tùy chọn)](#sinh-mã-tùy-chọn). Không đặt thì `off`.
 - `mll run --no-tensors`: in `...` thay cho giá trị tensor.
 
 ## Matmul trên GPU (Vulkan compute)
@@ -287,6 +288,30 @@ glslangValidator -V matmul.comp -DMLL_DENORM_PRESERVE --vn mll_matmul_spv -o mat
 glslangValidator -V matmul.comp --vn mll_matmul_ftz_spv -o matmul_ftz_spv.h
 ```
 
+## Sinh mã (tùy chọn)
+
+Bản build mặc định chỉ dùng kernel C và OpenBLAS, không biên dịch crate ngoài nào. Hai Cargo feature tùy chọn thêm đường sinh mã máy lúc chạy cho làn `fast`:
+
+| Feature | Trình sinh mã | Cần thêm |
+|---|---|---|
+| `jit-cranelift` | Cranelift, SIMD 128 bit | — |
+| `jit-llvm` | LLVM 22, AVX2 | LLVM 22 kèm gói phát triển (`llvm-config`) |
+
+```sh
+cargo fetch --locked
+cargo build --release --locked -p mll-cli --features jit-cranelift
+MLL_CODEGEN=cranelift ./target/release/mll run chain.mll
+```
+
+Với LLVM, thay bằng `--features jit-llvm` và `MLL_CODEGEN=llvm`. Nếu `llvm-config` của LLVM 22 không có trong `PATH`, đặt `LLVM_SYS_221_PREFIX` tới thư mục cài LLVM 22 (ví dụ `/usr/lib64/llvm22`). Bản build này nạp `libLLVM` của hệ thống lúc chạy. Có thể bật cả hai feature cùng lúc.
+
+- `MLL_CODEGEN=off|cranelift|llvm` chọn đường chạy, mặc định `off`. Giá trị khác, hoặc chọn trình sinh mã mà bản build không có feature tương ứng, thì báo `D-0404`.
+- Chỉ làn `fast` dùng mã sinh ra; `ref` và `gpu` không đổi. Kết quả nằm trong cùng dung sai với làn `fast`.
+- Khi `MLL_CODEGEN` khác `off`, cuối lượt chạy in một dòng ra stderr, ví dụ `codegen: backend=cranelift lane=fast fused_groups=3 fused_ops=12 adamw_steps=0`: số nhóm đã gộp, số phép nằm trong các nhóm đó, và số bước AdamW chạy bằng mã sinh ra. `off` không in dòng này.
+- Gộp phép: các phép từng phần tử liên tiếp (`+ - * /`, `relu`, `scale`, `axpy`, `cast(x, f32)`) trên tensor f32 cùng shape, từ 4096 phần tử, chạy chung một vòng lặp thay vì mỗi phép một lượt. Kết quả trung gian vẫn được ghi ra bộ nhớ, trừ khi không còn gì đọc lại (chẳng hạn chạy `--no-tensors` mà không `backward`).
+- Cập nhật `AdamW`/`Adam` của tham số f32 từ 4096 phần tử cũng chạy bằng mã sinh ra.
+- `Cargo.lock` liệt kê cả crate của hai feature, nên trên máy mới, build `--offline` (kể cả không bật feature nào, như `tools/build_all.sh`) cần `cargo fetch --locked` một lần, có mạng.
+
 ## Backend
 
 | Backend | Trạng thái | Đã kiểm với |
@@ -307,6 +332,7 @@ Backend chưa hiện thực thì không chọn được: `MLL_KERNEL_PATH` chỉ
 
 ```sh
 export MLL_BUILD_DIR="$HOME/.cache/mll-build"
+cargo fetch --locked
 tools/build_all.sh
 tools/test_all.sh
 ```
@@ -335,7 +361,7 @@ cargo test --workspace --features fault-injection --locked --no-fail-fast
 ## Cấu trúc
 
 - `crates/mll-core`: lexer, parser, type checker, planner, verifier, budget, autodiff, chẩn đoán, kế toán trang.
-- `crates/mll-backend-cpu`: kernel C trong `csrc/` (làn ref và làn fast AVX2), FFI, dispatcher, khởi tạo OpenBLAS, pool KV-cache, matmul Vulkan (`csrc/gpu/`, `src/gpu.rs`).
+- `crates/mll-backend-cpu`: kernel C trong `csrc/` (làn ref và làn fast AVX2), FFI, dispatcher, khởi tạo OpenBLAS, pool KV-cache, matmul Vulkan (`csrc/gpu/`, `src/gpu.rs`), sinh mã tùy chọn (`src/codegen/`).
 - `crates/mll-cli`: driver `mll`.
 - `stdlib/`: khai báo mẫu cho bộ nhớ và optimizer.
 - `tools/`: script build và test.

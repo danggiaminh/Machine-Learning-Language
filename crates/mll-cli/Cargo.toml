@@ -12,6 +12,9 @@ path = "src/main.rs"
 # Cờ `--inject-fault` và mã tiêm lỗi cho test; không bật mặc định để không có
 # trong binary sản phẩm. tools/test_all.sh bật khi chạy cargo test.
 fault-injection = []
+# Sinh mã tùy chọn, chọn lúc chạy bằng MLL_CODEGEN.
+jit-cranelift = ["mll-backend-cpu/jit-cranelift"]
+jit-llvm = ["mll-backend-cpu/jit-llvm"]
 
 [dependencies]
 mll-core = { path = "../mll-core" }

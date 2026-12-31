@@ -19,6 +19,8 @@
 //!    MLL_E_ARG trên lời gọi do compiler sinh.
 
 use crate::blas_init;
+use crate::codegen::CodegenMode;
+use crate::codegen::fuse::{FusionPlan, FusionRun, fuse_run};
 use crate::ffi::MllTensor;
 use crate::kernels;
 use crate::paged_pool::{Operand, PoolError, PoolMemory, Role};
@@ -512,7 +514,7 @@ fn is_float_compute_dtype(dtype_code: i32) -> bool {
     matches!(dtype_code, 2..=4)
 }
 
-fn check_float_scalar(value: f64, dtype_code: i32) -> Result<(), DispatchError> {
+pub(crate) fn check_float_scalar(value: f64, dtype_code: i32) -> Result<(), DispatchError> {
     if is_float_compute_dtype(dtype_code) && value.is_finite() && value.abs() > f64::from(f32::MAX)
     {
         return Err(DispatchError::ScalarOutOfRange { value, dtype_code });
@@ -1738,7 +1740,7 @@ fn binary_op_dtype_supported(op: BinaryOpKind, dtype: DType) -> bool {
 /// lọt điều kiện này chắc chắn lát phẳng được; tensor không lọt cứ rơi
 /// về tuần tự, không phải lỗi). `ndim` phải đã kiểm `1..=8` và shape
 /// dương bởi caller.
-fn binary_flat_contiguous(t: &MllTensor, ndim: usize) -> bool {
+pub(crate) fn binary_flat_contiguous(t: &MllTensor, ndim: usize) -> bool {
     let mut expected: i64 = 1;
     for d in (0..ndim).rev() {
         if t.stride[d] != expected {
@@ -6459,6 +6461,12 @@ pub struct PreparedStep<'a> {
     seed_shift: std::cell::Cell<u64>,
     /// Hàng đợi op đã sắp xếp, chưa lấy op nào; mỗi lượt chạy chép ra dùng.
     queues: StepOpQueues<'a>,
+    /// Chế độ sinh mã của các lượt chạy.
+    codegen: std::cell::Cell<CodegenMode>,
+    discard_unobserved: std::cell::Cell<bool>,
+    /// Nhóm gộp theo `discard_unobserved` (`false`, `true`), dựng ở lượt chạy
+    /// sinh mã đầu tiên cần tới.
+    fusion: [std::cell::OnceCell<FusionPlan>; 2],
 }
 
 impl<'a> PreparedStep<'a> {
@@ -6497,7 +6505,23 @@ impl<'a> PreparedStep<'a> {
             copies_by_call: group_copies_by_call(plan),
             seed_shift: std::cell::Cell::new(0),
             queues: StepOpQueues::new(plan),
+            codegen: std::cell::Cell::new(crate::codegen::mode()),
+            discard_unobserved: std::cell::Cell::new(false),
+            fusion: Default::default(),
         }
+    }
+
+    /// Đổi chế độ sinh mã của các lượt chạy sau (mặc định là chế độ của tiến
+    /// trình, [`crate::codegen::mode`]). Chỉ có tác dụng trên plan làn fast.
+    pub fn set_codegen(&self, mode: CodegenMode) {
+        self.codegen.set(mode);
+    }
+
+    /// Bên gọi cam kết không đọc tensor trung gian nào: cả `on_op_done` lẫn sau
+    /// lượt chạy không đọc đích mà chỉ op khác trong cùng chuỗi dùng. Khi đó mã
+    /// gộp được bỏ ghi đích đã chết và chạy cả nhóm ghi đè lên nhau.
+    pub fn set_discard_unobserved(&self, discard: bool) {
+        self.discard_unobserved.set(discard);
     }
 
     /// Cộng `shift` (wrapping) vào seed của mọi op `sample` ở các lần chạy sau, để vòng
@@ -6778,10 +6802,10 @@ fn paged_kv_cache_desc(
 }
 
 /// Callback `on_op_done` của [`StepRunOptions`], các segment mượn lần lượt.
-type OnOpDone<'a> = Option<&'a mut dyn FnMut(u32, &str)>;
+pub(crate) type OnOpDone<'a> = Option<&'a mut dyn FnMut(u32, &str)>;
 
 /// Gọi callback `on_op_done` (nếu có) cho op vừa chạy xong, với tên đích.
-fn notify_op_done(on_op_done: &mut OnOpDone<'_>, op_index: u32, name: &str) {
+pub(crate) fn notify_op_done(on_op_done: &mut OnOpDone<'_>, op_index: u32, name: &str) {
     if let Some(cb) = on_op_done.as_deref_mut() {
         cb(op_index, name);
     }
@@ -6789,7 +6813,7 @@ fn notify_op_done(on_op_done: &mut OnOpDone<'_>, op_index: u32, name: &str) {
 
 /// Mọi op cùng loại của plan, đã sắp ổn định theo `op_index` và lấy ra dần
 /// theo thứ tự đó.
-struct OpQueue<'a, T> {
+pub(crate) struct OpQueue<'a, T> {
     /// `(op_index, op)`.
     ops: std::rc::Rc<[(u32, &'a T)]>,
     /// Vị trí của op kế tiếp chưa lấy.
@@ -6825,7 +6849,7 @@ impl<'a, T> OpQueue<'a, T> {
 
     /// Lấy op kế tiếp nếu nó ở đúng `op_index`; khác chỉ số hoặc đã hết thì
     /// `None` và hàng đợi giữ nguyên.
-    fn take_at(&mut self, op_index: u32) -> Option<&'a T> {
+    pub(crate) fn take_at(&mut self, op_index: u32) -> Option<&'a T> {
         let &(index, op) = self.ops.get(self.next)?;
         if index != op_index {
             return None;
@@ -6838,12 +6862,12 @@ impl<'a, T> OpQueue<'a, T> {
 /// Hàng đợi của mọi danh sách op trong plan; thứ tự trường là thứ tự segment
 /// của [`run_step_inner`].
 #[derive(Clone)]
-struct StepOpQueues<'a> {
-    unary: OpQueue<'a, mll_core::plan::EffectiveUnary>,
-    binary: OpQueue<'a, mll_core::plan::EffectiveBinary>,
+pub(crate) struct StepOpQueues<'a> {
+    pub(crate) unary: OpQueue<'a, mll_core::plan::EffectiveUnary>,
+    pub(crate) binary: OpQueue<'a, mll_core::plan::EffectiveBinary>,
     compare: OpQueue<'a, EffectiveCompare>,
-    cast: OpQueue<'a, EffectiveCast>,
-    scale_axpy: OpQueue<'a, EffectiveScaleAxpy>,
+    pub(crate) cast: OpQueue<'a, EffectiveCast>,
+    pub(crate) scale_axpy: OpQueue<'a, EffectiveScaleAxpy>,
     softmax: OpQueue<'a, EffectiveSoftmax>,
     norm: OpQueue<'a, EffectiveNorm>,
     reduce: OpQueue<'a, EffectiveReduce>,
@@ -6942,20 +6966,22 @@ fn group_copies_by_call(plan: &mll_core::plan::StepPlan) -> CopiesByCall<'_> {
 
 /// Phần không đổi của một lượt [`run_step_inner`], truyền cho hàm của từng
 /// segment; mọi tham chiếu và con trỏ sống suốt lượt chạy.
-struct StepRunCtx<'a> {
+pub(crate) struct StepRunCtx<'a> {
     /// Xem [`PreparedStep::set_sample_seed_shift`].
     seed_shift: u64,
     plan: &'a mll_core::plan::StepPlan,
     /// Dựng descriptor của tensor theo tên ([`desc_for`] trên `step_base`).
-    tensor_desc: &'a dyn Fn(&str) -> Result<MllTensor, DispatchError>,
+    pub(crate) tensor_desc: &'a dyn Fn(&str) -> Result<MllTensor, DispatchError>,
     planned_by_name: &'a NameMap<'a, &'a mll_core::plan::PlannedTensor>,
     copies_by_call: &'a CopiesByCall<'a>,
-    forbidden_ranges: &'a [(usize, usize)],
+    pub(crate) forbidden_ranges: &'a [(usize, usize)],
     pool: Option<&'a PoolMemory>,
-    thread_pool: Option<&'a crate::thread_pool::ThreadPool>,
+    pub(crate) thread_pool: Option<&'a crate::thread_pool::ThreadPool>,
     /// Workspace đã chốt của lượt chạy, dài `ws_bytes` byte.
     ws: *mut c_void,
     ws_bytes: usize,
+    /// Nhóm gộp khi lượt chạy dùng sinh mã.
+    pub(crate) fusion: Option<FusionRun<'a>>,
 }
 
 /// Segment 1 của [`run_step_inner`]: unary (silu, gelu, relu).
@@ -8145,6 +8171,18 @@ unsafe fn run_step_inner(
     }
     let plan = step.plan;
     let mut queues = step.queues.clone();
+    let codegen = step.codegen.get();
+    let fusion = (codegen != CodegenMode::Off && plan.kernel_path == KernelPath::Fast).then(|| {
+        let discard = step.discard_unobserved.get();
+        FusionRun {
+            plan: step.fusion[usize::from(discard)].get_or_init(|| {
+                let binding_of = |name: &str| step.binding_by_name.get(name).copied();
+                FusionPlan::new(plan, binding_of, discard)
+            }),
+            mode: codegen,
+            discard_unobserved: discard,
+        }
+    });
     let tensor_desc = |name: &str| match step.descs.get(name) {
         Some(desc) => Ok(*desc),
         None => desc_for(
@@ -8166,6 +8204,7 @@ unsafe fn run_step_inner(
         thread_pool,
         ws,
         ws_bytes,
+        fusion,
     };
 
     // Đi song song các danh sách đã sắp: luôn xử lý op_index nhỏ hơn tiếp
@@ -8178,6 +8217,9 @@ unsafe fn run_step_inner(
         // SAFETY: điều kiện của hàm này truyền nguyên vẹn cho từng segment;
         // ctx dựng từ chính tham số của hàm này và sống hết vòng lặp.
         unsafe {
+            if ctx.fusion.is_some() && fuse_run(&ctx, &mut queues, op_index, &mut on_op_done) {
+                continue;
+            }
             run_unary_segment(&ctx, &mut queues.unary, op_index, &mut on_op_done)?;
             run_binary_segment(&ctx, &mut queues.binary, op_index, &mut on_op_done)?;
             run_compare_segment(&ctx, &mut queues.compare, op_index, &mut on_op_done)?;

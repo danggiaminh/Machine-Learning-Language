@@ -68,6 +68,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Write as _;
 
+use mll_backend_cpu::codegen::adamw::try_adamw_step;
 use mll_backend_cpu::dispatch::{
     BackwardChain, TensorBinding, dispatch_adamw_step_checked, dispatch_amp_unscale_check_checked,
 };
@@ -771,6 +772,7 @@ unsafe fn update_params(
 ) -> Result<(), DriverFailure> {
     let train = ctx.train;
     let opt = &train.optimizer;
+    let codegen = mll_backend_cpu::codegen::mode();
     state.dirty = true;
     #[cfg(feature = "fault-injection")]
     let last = train.params.len() - 1;
@@ -790,6 +792,25 @@ unsafe fn update_params(
         // SAFETY: param trong arena step, grad/m/v ở các ô rời nhau của
         // vùng session, mỗi ô đủ cỡ binding; descriptor trên stack.
         unsafe {
+            // Sinh mã (`MLL_CODEGEN`) trên làn fast; không áp dụng được thì
+            // kernel C bên dưới, kể cả để báo đúng lỗi.
+            if try_adamw_step(
+                codegen,
+                ctx.plan.kernel_path,
+                &param,
+                &grad,
+                &m,
+                &v,
+                state.t[idx],
+                opt.lr,
+                opt.beta1,
+                opt.beta2,
+                opt.weight_decay,
+                opt.eps,
+                ctx.forbidden,
+            ) {
+                continue;
+            }
             dispatch_adamw_step_checked(
                 &param,
                 &grad,

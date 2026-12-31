@@ -224,6 +224,7 @@
 //!   được trỏ trang của bảng khác.
 
 use mll_backend_cpu::blas_init::{self, WarmupBuffer};
+use mll_backend_cpu::codegen::CodegenMode;
 use mll_backend_cpu::dispatch::{
     DispatchError, TensorBinding, backward_chain_workspace, open_session, run_backward_chain,
     run_step_scratch_bytes,
@@ -2007,6 +2008,25 @@ fn run_program(
             mll_backend_cpu::gpu::matmul_calls(),
             device.name,
             device.driver()
+        ));
+    }
+    // Có sinh mã: một dòng tóm tắt cuối lượt, cùng kiểu với dòng của làn gpu.
+    let codegen = mll_backend_cpu::codegen::mode();
+    if codegen != CodegenMode::Off {
+        let s = mll_backend_cpu::codegen::stats();
+        let lane = if prepared.gpu {
+            "gpu"
+        } else if prepared.plan.kernel_path == KernelPath::Fast {
+            "fast"
+        } else {
+            "ref"
+        };
+        note(&format!(
+            "codegen: backend={} lane={lane} fused_groups={} fused_ops={} adamw_steps={}",
+            codegen.name(),
+            s.fused_groups,
+            s.fused_ops,
+            s.adamw_steps
         ));
     }
     // Cảnh báo cũng có thể chứa tên nội bộ: bỏ dấu như báo cáo.
@@ -4979,6 +4999,33 @@ fn kernel_path_from_env() -> Result<(KernelPath, bool), DriverFailure> {
             format!("invalid MLL_KERNEL_PATH={value:?}: expected ref, fast or gpu"),
             true,
         )),
+    }
+}
+
+/// Đọc `MLL_CODEGEN` (off/cranelift/llvm; không đặt hoặc rỗng là off). Giá trị
+/// lạ, hay backend không có trong bản build, là lỗi startup D-0404. Sinh mã chỉ
+/// áp cho làn fast. Làn gpu lập kế hoạch như ref nên không gộp, và AdamW chạy kernel C.
+fn codegen_from_env() -> Result<CodegenMode, DriverFailure> {
+    let Some(value) = std::env::var_os("MLL_CODEGEN") else {
+        return Ok(CodegenMode::Off);
+    };
+    let Some(mode) = value.to_str().and_then(CodegenMode::parse) else {
+        return Err(DriverFailure::new(
+            codes::consts::D_0404,
+            format!("invalid MLL_CODEGEN={value:?}: expected off, cranelift or llvm"),
+            true,
+        ));
+    };
+    match mode.feature() {
+        Some(feature) if !mode.available() => Err(DriverFailure::new(
+            codes::consts::D_0404,
+            format!(
+                "MLL_CODEGEN={} needs a build with --features {feature}",
+                mode.name()
+            ),
+            true,
+        )),
+        _ => Ok(mode),
     }
 }
 

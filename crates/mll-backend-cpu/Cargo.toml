@@ -4,12 +4,37 @@ edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
 
+[features]
+# Sinh mã tùy chọn (biến MLL_CODEGEN). Không bật mặc định: build mặc định
+# không biên dịch crate ngoài nào.
+default = []
+jit-cranelift = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+    "dep:cranelift-jit",
+    "dep:cranelift-native",
+]
+jit-llvm = ["dep:llvm-sys"]
+
 [dependencies]
 mll-core = { path = "../mll-core" }
+cranelift-codegen = { version = "=0.139.1", optional = true }
+cranelift-frontend = { version = "=0.139.1", optional = true }
+cranelift-module = { version = "=0.139.1", optional = true }
+cranelift-jit = { version = "=0.139.1", optional = true }
+cranelift-native = { version = "=0.139.1", optional = true }
+# LLVM 22.1, liên kết động với libLLVM của hệ thống.
+llvm-sys = { version = "=221.1.4", optional = true, features = ["prefer-dynamic"] }
 
 [[test]]
 name = "blas_init"
 path = "tests/blas_init.rs"
+harness = false
+
+[[test]]
+name = "codegen_run_step"
+path = "tests/codegen_run_step.rs"
 harness = false
 
 [[test]]

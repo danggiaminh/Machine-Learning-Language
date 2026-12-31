@@ -34,10 +34,10 @@ use mll_core::plan::{
 use crate::prefill::{PromptBlock, block_calls};
 use crate::{
     At, CheckpointIo, DriverFailure, LoweredCall, LoweredProgram, PreparedPlan, backward_layout,
-    backward_workspace_probe, budget_failure, check_backward_loss_one_element, elem_size,
-    forward_bindings, kernel_path_from_env, paged_config_for, paged_metadata_bytes, paged_pool_len,
-    paged_table_entries, plan_config_for, runner_scratch_probe, thread_count_from_env, train,
-    unsupported,
+    backward_workspace_probe, budget_failure, check_backward_loss_one_element, codegen_from_env,
+    elem_size, forward_bindings, kernel_path_from_env, paged_config_for, paged_metadata_bytes,
+    paged_pool_len, paged_table_entries, plan_config_for, runner_scratch_probe,
+    thread_count_from_env, train, unsupported,
 };
 
 /// Shape lưu của từng tensor: (hàng, cột, dtype, ndim).
@@ -827,6 +827,7 @@ fn session_plan_input(lowered: &LoweredProgram) -> Result<(SessionPlanInput, boo
     // chúng tới op cuối của step khi chương trình có `backward`.
     config.retain_matmul_copies = lowered.backward.is_some();
     let (kernel_path, gpu) = kernel_path_from_env()?;
+    mll_backend_cpu::codegen::set_mode(codegen_from_env()?);
     let input = SessionPlanInput {
         config,
         kernel_path,

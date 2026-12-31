@@ -122,6 +122,12 @@ jobs:
           rustup toolchain install
           rustc --version
 
+      # Cargo.lock liệt kê cả crate của jit-cranelift và jit-llvm. Cargo cần chúng
+      # trong cache để phân giải khi --offline, dù không bật feature (thiếu thì build
+      # --offline báo "no matching package named cranelift-codegen").
+      - name: Tải crate theo Cargo.lock
+        run: cargo fetch --locked
+
       - name: Kiểm định dạng
         if: matrix.lint
         run: cargo fmt --all -- --check

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 
 use mll_backend_cpu::dispatch::{
-    DispatchError, PreparedStep, StepRunOptions, TensorBinding, run_step, run_step_scratch_bytes,
+    DispatchError, PreparedStep, StepRunOptions, TensorBinding, run_step_scratch_bytes,
 };
 use mll_backend_cpu::paged_pool::PoolMemory;
 use mll_backend_cpu::thread_pool::ThreadPool;
@@ -1423,7 +1423,7 @@ impl<'a> StepRunner<'a> {
     /// bước cuối). Callback luôn được truyền: nó còn ghi op cuối đã xong, để lỗi chỉ số
     /// nêu đúng op hỏng. Caller xoá hay cắt `snapshot` trước khi gọi.
     /// `ready` là `step_plan` đã chuẩn bị sẵn trên `self.bindings` và arena này;
-    /// `None` thì [`run_step`] tự chuẩn bị cho đúng lượt này.
+    /// `None` thì chuẩn bị cho đúng lượt này.
     fn run_plan(
         &mut self,
         step_plan: &StepPlan,
@@ -1431,6 +1431,13 @@ impl<'a> StepRunner<'a> {
         with_snapshot: bool,
     ) -> Result<(), DriverFailure> {
         let step = self.step;
+        // Sinh mã chỉ được bỏ ghi tensor trung gian khi không ai đọc đích của
+        // từng op (dòng snapshot, trừ `--no-tensors`) và không ai đọc arena sau
+        // lượt chạy ngoài các op (backward, vòng sinh token).
+        let discard_unobserved = (!with_snapshot
+            || crate::HIDE_TENSORS.load(std::sync::atomic::Ordering::Relaxed))
+            && self.prepared.backward.is_none()
+            && self.prepared.infer_decode.is_none();
         let snapshot = &mut self.snapshot;
         let page_owners = &mut self.page_owners;
         let mut last_done: Option<u32> = None;
@@ -1456,16 +1463,15 @@ impl<'a> StepRunner<'a> {
         let result = unsafe {
             let forbidden = &self.resources.forbidden_forward;
             match ready {
-                Some(ready) => ready.run(forbidden, self.loop_ws, self.loop_ws_bytes, opts),
-                None => run_step(
-                    step_plan,
-                    self.bindings,
-                    step.base,
-                    forbidden,
-                    self.loop_ws,
-                    self.loop_ws_bytes,
-                    opts,
-                ),
+                Some(ready) => {
+                    ready.set_discard_unobserved(discard_unobserved);
+                    ready.run(forbidden, self.loop_ws, self.loop_ws_bytes, opts)
+                }
+                None => {
+                    let once = PreparedStep::new(step_plan, self.bindings, step.base);
+                    once.set_discard_unobserved(discard_unobserved);
+                    once.run(forbidden, self.loop_ws, self.loop_ws_bytes, opts)
+                }
             }
         };
         // Đụng trang xảy ra ở một op đã xong, trước mọi lỗi của op sau nó: báo trước.
