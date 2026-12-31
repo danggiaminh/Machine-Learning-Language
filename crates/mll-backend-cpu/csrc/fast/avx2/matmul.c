@@ -189,6 +189,9 @@
  * và đệm 16 KiB nằm trong L2 của lõi đích.
  */
 enum { FA_MC = 64, FA_NC = 64, FA_KC = 128, FA_MR = 6, FA_NR = 8 };
+/* Số float tối đa của panel A dùng chung cả lượt (M * K <= hằng này, 16 MiB f32). Vượt quá
+ * thì mỗi tile tự đóng gói A như cũ: kết quả không đổi, chỉ khác bộ nhớ ws. */
+enum { FA_SHARED_A_MAX = 1 << 22 };
 
 /*
  * Hằng đa luồng của đường nhanh (xem khối "Đa luồng" sau fa_plan). Luật ở
@@ -310,6 +313,12 @@ typedef struct fa_plan {
     int64_t panel_cols; /* min(N, FA_NC): bề ngang panel B và đệm cộng dồn */
     size_t seg_panel_a; /* byte đoạn panel A trong ws, bội MLL_WS_ALIGN */
     size_t seg_panel;   /* byte đoạn panel B trong ws, bội MLL_WS_ALIGN */
+    int32_t shared_a;      /* 1 khi panel A cả lượt đóng gói một lần vào đoạn ws dùng chung */
+    size_t seg_shared_a;   /* byte đoạn A dùng chung, bội MLL_WS_ALIGN; 0 khi shared_a = 0 */
+    size_t shared_a_off;   /* byte offset đoạn A dùng chung trong ws: đặt sau mọi slot */
+    int32_t shared_b;      /* 1 khi panel B cả lượt đóng gói một lần vào đoạn ws dùng chung */
+    size_t seg_shared_b;   /* byte đoạn B dùng chung, bội MLL_WS_ALIGN; 0 khi shared_b = 0 */
+    size_t shared_b_off;   /* byte offset đoạn B dùng chung trong ws: đặt sau đoạn A */
     size_t ws_need;     /* byte ws cần; 0 khi kind khác FA_GEMM; mode dot giữ số này */
     size_t slot_bytes;  /* byte một slot ws của một luồng = seg_panel_a + seg_panel + seg_acc */
     int32_t use_parallel; /* 1 khi lượt này đủ ngưỡng chạy đa luồng */
@@ -1173,7 +1182,9 @@ static mll_status fa_plan_layout(const mll_tensor *out, const mll_tensor *a, con
          * luồng hiệu dụng khi lượt này song song, ngược lại đúng 1 slot.
          * Panel của task chỉ nằm trong slot của luồng chạy
          * task đó nên không chia sẻ giữa các luồng; đổi lại task tự chứa nên cả
-         * đường đơn luồng cũng pack lại panel cho từng khối hàng. Mode dot không dùng ws
+         * đường đơn luồng cũng pack lại panel cho từng khối hàng, trừ khi panel A (từ hai
+         * tile cột) hoặc panel B (từ hai tile hàng) đóng gói dùng chung cả lượt, đặt sau mọi
+         * slot tại shared_a_off và shared_b_off. Mode dot không dùng ws
          * nhưng giữ đúng số này, để ws chỉ phụ thuộc dtype, shape, stride và số
          * luồng, không phụ thuộc mode. Chỉ số đã bị chặn bởi hằng nhỏ ở trên nên
          * tràn size_t không tới được với các hằng hiện tại; vẫn kiểm như ref để
@@ -1202,7 +1213,37 @@ static mll_status fa_plan_layout(const mll_tensor *out, const mll_tensor *a, con
         }
         p->panel_cols = pnc;
         p->slot_bytes = seg_one;
-        p->ws_need = slots * seg_one;
+        p->shared_a = 0;
+        p->seg_shared_a = 0;
+        p->shared_a_off = slots * seg_one;
+        /* Panel A dùng chung: từ hai tile cột trở lên, A được đóng gói lại ở mỗi tile cột
+         * (vì nó chuyển vị), nên đóng gói một lần cho cả lượt. F64 đi đường riêng. */
+        if (p->dtype != MLL_F64 && p->k >= 1 && (p->n + FA_NC - 1) / FA_NC > 1 &&
+            p->m <= FA_SHARED_A_MAX / p->k) {
+            if (!fa_ws_segment(p->m, p->k, sizeof(float), &p->seg_shared_a) ||
+                p->seg_shared_a > SIZE_MAX - p->shared_a_off) {
+                return MLL_E_UNSUPPORTED;
+            }
+            p->shared_a = 1;
+        }
+        /* Panel B dùng chung: từ hai tile hàng trở lên, B được đóng gói lại ở mỗi tile hàng.
+         * Kích thước là K x N làm tròn theo khối cột (mỗi khối FA_NC cột), cùng giới hạn cỡ. */
+        p->shared_b = 0;
+        p->seg_shared_b = 0;
+        p->shared_b_off = p->shared_a_off + p->seg_shared_a;
+        {
+            const int64_t n_pad = ((p->n + FA_NC - 1) / FA_NC) * FA_NC;
+
+            if (p->dtype != MLL_F64 && p->k >= 1 && p->m > FA_MC &&
+                p->k <= FA_SHARED_A_MAX / n_pad) {
+                if (!fa_ws_segment(p->k, n_pad, sizeof(float), &p->seg_shared_b) ||
+                    p->seg_shared_b > SIZE_MAX - p->shared_b_off) {
+                    return MLL_E_UNSUPPORTED;
+                }
+                p->shared_b = 1;
+            }
+        }
+        p->ws_need = p->shared_b_off + p->seg_shared_b;
     }
     return MLL_OK;
 }
@@ -1928,7 +1969,7 @@ static void fa_store_block(const float *restrict acc, int64_t mc_blk, int64_t pn
  * nhau: task = jb * row_blocks + ib là khối hàng i0 = ib * FA_MC của dải cột
  * j0 = jb * FA_NC (đúng thứ tự vòng cột ngoài/hàng trong của bản đơn luồng cũ, nên
  * đường đơn luồng chạy cùng dãy task, cùng slot 0). Mỗi task tự đủ: xóa acc của
- * slot, loop K theo FA_KC pack panel A và panel B của slot (khối đọc B thẳng bỏ panel
+ * slot, loop K theo FA_KC. Panel A và B đóng gói tại chỗ trong slot, hoặc đọc từ đoạn dùng chung cả lượt khi lượt có (fa_pack_shared_a/b, xem fa_plan_layout); khối đọc B thẳng bỏ panel
  * B, xem fa_gemm_block32) rồi cộng dồn, ghi out theo chiều chính của lát. Vì mỗi ô
  * out thuộc đúng một task và thứ tự cộng theo K trong từng ô không đổi (đúng thân
  * vòng cũ), phép cộng/K và kết quả hữu hạn của đa luồng khớp đơn luồng theo thiết
@@ -1953,6 +1994,8 @@ typedef struct fa_task32_ctx {
     const fa_plan *p;
     void *ws;
     int64_t row_blocks; /* ceil(M / FA_MC) */
+    float *shared_a;    /* panel A dùng chung cả lượt (ws), NULL khi đóng gói tại chỗ */
+    float *shared_b;    /* panel B dùng chung cả lượt (ws), NULL khi đóng gói tại chỗ */
 } fa_task32_ctx;
 
 static void fa_gemm_block32(const fa_task32_ctx *c, int64_t i0, int64_t j0, int slot) {
@@ -1988,12 +2031,23 @@ static void fa_gemm_block32(const fa_task32_ctx *c, int64_t i0, int64_t j0, int 
         const int64_t kc = p->k - k0 < FA_KC ? p->k - k0 : FA_KC;
         const float *bsrc = panel;
         int64_t ldb = pnc;
+        /* Panel A của khối hàng này. Khi lượt đã đóng gói A một lần vào ws dùng chung
+         * (c->shared_a, xem fa_pack_shared_a), đọc thẳng từ đó: cùng bố cục (lda_p = mc_blk)
+         * và cùng giá trị với panel đóng gói tại chỗ, nên phép tính không đổi. */
+        const float *pa = c->shared_a ? c->shared_a + i0 * p->k + mc_blk * k0 : panel_a;
 
-        fa_pack_panel_a(panel_a, mc_blk, c->a_base, c->a_s0, c->a_s1, p->dtype,
-                        p->trans_a, i0, k0, kc);
+        if (!c->shared_a) {
+            fa_pack_panel_a(panel_a, mc_blk, c->a_base, c->a_s0, c->a_s1, p->dtype,
+                            p->trans_a, i0, k0, kc);
+        }
         if (b_direct) {
             bsrc = (const float *)c->b_base + k0 * c->b_s0 + j0;
             ldb = c->b_s0;
+        } else if (c->shared_b) {
+            /* Panel B đã đóng gói một lần cho cả lượt (fa_pack_shared_b): cùng bố cục, ld = pnc,
+             * cùng giá trị với fa_pack_panel tại chỗ. */
+            bsrc = c->shared_b + j0 * p->k + k0 * pnc;
+            ldb = pnc;
         } else {
             fa_pack_panel(panel, pnc, c->b_base, c->b_s0, c->b_s1, p->dtype, p->trans_b,
                           k0, kc, j0, nc_tile);
@@ -2003,7 +2057,7 @@ static void fa_gemm_block32(const fa_task32_ctx *c, int64_t i0, int64_t j0, int 
         for (r0 = 0; r0 < mc_blk; r0 += FA_MR) {
             const int64_t mr = mc_blk - r0 < FA_MR ? mc_blk - r0 : FA_MR;
 
-            fa_cols_ladder(mr, bsrc, ldb, panel_a, lda_p, r0, kc, acc + r0 * pnc, pnc,
+            fa_cols_ladder(mr, bsrc, ldb, pa, lda_p, r0, kc, acc + r0 * pnc, pnc,
                            vec_cols);
         }
         /* Cột đuôi [vec_cols, nc_tile): một lời gọi cho mọi hàng của khối, sau mọi tile
@@ -2011,7 +2065,7 @@ static void fa_gemm_block32(const fa_task32_ctx *c, int64_t i0, int64_t j0, int 
          * kk tăng dần trong panel, panel KC tăng dần, nên dời chỗ gọi ra khỏi vòng tile
          * không đổi phép tính của ô nào. */
         if (vec_cols < nc_tile) {
-            fa_tail_cols_rows(bsrc, ldb, panel_a, lda_p, mc_blk, kc, acc, pnc, vec_cols,
+            fa_tail_cols_rows(bsrc, ldb, pa, lda_p, mc_blk, kc, acc, pnc, vec_cols,
                               nc_tile);
         }
     }
@@ -2190,6 +2244,107 @@ static void fa_row_slice(const fa_executor *exec, const void *a_base, const void
     }
 }
 
+/*
+ * Đóng gói A dùng chung cho cả lượt. Panel A của khối hàng ib và panel k0 nằm ở
+ * shared_a + i0 * K + mc_blk * k0 (i0 = ib * FA_MC), đúng bố cục mà fa_gemm_block32 đọc.
+ * Mỗi task đóng gói một panel bằng chính fa_pack_panel_a; các panel không giao nhau và
+ * pool chạy xong hết trước khi tile nào đọc, nên chia luồng không đổi giá trị.
+ */
+typedef struct fa_packa_ctx {
+    const fa_plan *p;
+    const void *a_base;
+    int64_t a_s0;
+    int64_t a_s1;
+    float *shared_a;
+    int64_t k_panels;
+} fa_packa_ctx;
+
+static void fa_packa_task(void *vctx, int64_t task, int slot) {
+    const fa_packa_ctx *c = (const fa_packa_ctx *)vctx;
+    const fa_plan *p = c->p;
+    const int64_t ib = task / c->k_panels;
+    const int64_t k0 = (task % c->k_panels) * FA_KC;
+    const int64_t i0 = ib * FA_MC;
+    const int64_t mc_blk = p->m - i0 < FA_MC ? p->m - i0 : FA_MC;
+    const int64_t kc = p->k - k0 < FA_KC ? p->k - k0 : FA_KC;
+
+    (void)slot;
+    fa_pack_panel_a(c->shared_a + i0 * p->k + mc_blk * k0, mc_blk, c->a_base, c->a_s0,
+                    c->a_s1, p->dtype, p->trans_a, i0, k0, kc);
+}
+
+static void fa_pack_shared_a(const fa_executor *exec, const void *a_base, int64_t a_s0,
+                             int64_t a_s1, const fa_plan *p, float *shared_a) {
+    fa_packa_ctx c;
+    const int64_t row_blocks = (p->m + FA_MC - 1) / FA_MC;
+    int64_t task;
+
+    c.p = p;
+    c.a_base = a_base;
+    c.a_s0 = a_s0;
+    c.a_s1 = a_s1;
+    c.shared_a = shared_a;
+    c.k_panels = (p->k + FA_KC - 1) / FA_KC;
+    if (p->use_parallel) {
+        fa_pool_run((fa_executor *)exec, fa_packa_task, &c, row_blocks * c.k_panels);
+    } else {
+        for (task = 0; task < row_blocks * c.k_panels; ++task) {
+            fa_packa_task(&c, task, 0);
+        }
+    }
+}
+
+/*
+ * Đóng gói B dùng chung cho cả lượt, đối xứng với A. Khối cột jb (j0 = jb * FA_NC) chiếm
+ * K * FA_NC float từ shared_b + j0 * K; panel k0 nằm ở đầu offset k0 * pnc trong khối đó
+ * (ld = pnc), đúng bố cục mà fa_gemm_block32 đọc. Mỗi task đóng gói một panel bằng chính
+ * fa_pack_panel; các panel không giao nhau và pool chạy xong trước khi tile nào đọc.
+ */
+typedef struct fa_packb_ctx {
+    const fa_plan *p;
+    const void *b_base;
+    int64_t b_s0;
+    int64_t b_s1;
+    float *shared_b;
+    int64_t k_panels;
+} fa_packb_ctx;
+
+static void fa_packb_task(void *vctx, int64_t task, int slot) {
+    const fa_packb_ctx *c = (const fa_packb_ctx *)vctx;
+    const fa_plan *p = c->p;
+    const int64_t jb = task / c->k_panels;
+    const int64_t k0 = (task % c->k_panels) * FA_KC;
+    const int64_t j0 = jb * FA_NC;
+    const int64_t nc_tile = p->n - j0 < FA_NC ? p->n - j0 : FA_NC;
+    const int64_t kc = p->k - k0 < FA_KC ? p->k - k0 : FA_KC;
+    const int64_t pnc = p->panel_cols;
+
+    (void)slot;
+    fa_pack_panel(c->shared_b + j0 * p->k + k0 * pnc, pnc, c->b_base, c->b_s0, c->b_s1,
+                  p->dtype, p->trans_b, k0, kc, j0, nc_tile);
+}
+
+static void fa_pack_shared_b(const fa_executor *exec, const void *b_base, int64_t b_s0,
+                             int64_t b_s1, const fa_plan *p, float *shared_b) {
+    fa_packb_ctx c;
+    const int64_t col_blocks = (p->n + FA_NC - 1) / FA_NC;
+    int64_t task;
+
+    c.p = p;
+    c.b_base = b_base;
+    c.b_s0 = b_s0;
+    c.b_s1 = b_s1;
+    c.shared_b = shared_b;
+    c.k_panels = (p->k + FA_KC - 1) / FA_KC;
+    if (p->use_parallel) {
+        fa_pool_run((fa_executor *)exec, fa_packb_task, &c, col_blocks * c.k_panels);
+    } else {
+        for (task = 0; task < col_blocks * c.k_panels; ++task) {
+            fa_packb_task(&c, task, 0);
+        }
+    }
+}
+
 static void fa_gemm_slice(const fa_executor *exec, const void *a_base, const void *b_base,
                           void *out_base, int64_t a_s0, int64_t a_s1, int64_t b_s0,
                           int64_t b_s1, const fa_plan *p, void *ws) {
@@ -2211,6 +2366,16 @@ static void fa_gemm_slice(const fa_executor *exec, const void *a_base, const voi
     c.p = p;
     c.ws = ws;
     c.row_blocks = (p->m + FA_MC - 1) / FA_MC;
+    c.shared_a = NULL;
+    if (p->shared_a) {
+        c.shared_a = (float *)((unsigned char *)ws + p->shared_a_off);
+        fa_pack_shared_a(exec, a_base, a_s0, a_s1, p, c.shared_a);
+    }
+    c.shared_b = NULL;
+    if (p->shared_b) {
+        c.shared_b = (float *)((unsigned char *)ws + p->shared_b_off);
+        fa_pack_shared_b(exec, b_base, b_s0, b_s1, p, c.shared_b);
+    }
     if (p->use_parallel) {
         fa_pool_run(c.exec, fa_task32, &c, p->par_tasks);
     } else {
