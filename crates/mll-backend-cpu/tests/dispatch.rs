@@ -412,11 +412,11 @@ fn forbidden_pool_range_blocks_matmul_wrapper() {
 }
 
 // ---------------------------------------------------------------------------
-// Wrapper backward g6 `dispatch_*_backward_checked`.
+// Wrapper backward `dispatch_*_backward_checked`.
 // Mọi descriptor trỏ vào Vec sống suốt lời gọi; workspace lấy qua hàm
 // `_workspace` tương ứng (wrapper tự query) trên buffer căn 64 do
 // `g6_ws` cấp. Giá trị kỳ vọng tính naive bằng f64 trong Rust theo công
-// thức của header g6 từng op.
+// thức của header backward từng op.
 // ---------------------------------------------------------------------------
 
 fn g6_pad(v: &[i64]) -> [i64; 8] {
@@ -1505,7 +1505,7 @@ fn backward_chain_binary_div_matches_hand_grad() {
 // ---------------------------------------------------------------------------
 // dispatch_binary_parallel qua ThreadPool.
 // Các wrapper binary trực tiếp (dispatch_add_checked...) không qua cổng
-// BLAS (kernel binary không dùng OpenBLAS — xem csrc/g1/binary.h), nên
+// BLAS (kernel binary không dùng OpenBLAS — xem csrc/ref/binary.h), nên
 // các test này chạy kernel thật không cần blas_init, khác mẫu cổng của
 // các runner có matmul ở trên.
 // ---------------------------------------------------------------------------

@@ -321,6 +321,60 @@ fn sample_decode_steps_equal_rows_of_one_batched_sample_in_both_lanes() {
     }
 }
 
+/// Đích khai `i64[]`, `i64[1]`, `i64[1, 1]` trong thân nhận `sample` với mọi
+/// `top_k`; dãy token bằng dãy của đích không khai kiểu.
+#[test]
+fn sample_into_declared_one_element_dest_equals_undeclared_dest_for_every_top_k() {
+    for lane in ["ref", "fast"] {
+        let env = [("MLL_KERNEL_PATH", lane)];
+        for k in [0, 1, 3] {
+            let dir = CaseDir::new("declared_dest");
+            write_ckpt(&dir, "const.ckpt", &const_weights());
+            let tokens = |field: &str| {
+                let body = format!("{field}{}", sample_step("1.0", k));
+                let src = decode_src("const.ckpt", 2, 8, 64, &body);
+                let (code, stdout, stderr) = run_decode(&dir, "d.mll", &src, &[0], &env);
+                assert_eq!(code, 0, "{lane} k={k} {field:?}: {stdout:?} {stderr:?}");
+                bracket_ints(&stdout, "tokens: [")
+            };
+            let want = tokens("");
+            assert_eq!(want.len(), 8, "{lane} k={k}: {want:?}");
+            for ty in ["i64[]", "i64[1]", "i64[1, 1]"] {
+                let got = tokens(&format!("            next: {ty}\n"));
+                assert_eq!(got, want, "{lane} k={k} {ty}");
+            }
+        }
+    }
+}
+
+/// Đích khai kiểu với `top_k` khác 1 mang cùng giá trị với đích không khai kiểu,
+/// và `embedding` đọc được nó; `i64[2]` là hai hàng logits.
+#[test]
+fn sample_with_top_k_three_into_declared_dest_feeds_embedding() {
+    for (rows, ty) in [(1, "i64[]"), (1, "i64[1]"), (2, "i64[2]")] {
+        let dir = CaseDir::new("declared_embed");
+        write_ckpt(&dir, "rows.ckpt", &rows_weights("lg", rows));
+        let src = format!(
+            "infer M {{\n    can_fail: true\n    input prompt: i64[seq <= 8]\n    output tokens: i64[gen <= 4]\n    lg: f32[{rows}, 8]\n    one: f32[1, 8]\n    w: f32[8, 2]\n    load_checkpoint(\"rows.ckpt\", lg)\n    sequence s from prompt {{\n        repeat 1 times {{\n            t = sample(lg, 1.0, 3, 42)\n            y: {ty}\n            y = sample(lg, 1.0, 3, 42)\n            x = embedding(y, w)\n            next = argmax(one)\n            tokens.append(keep next)\n        }}\n    }}\n}}\n"
+        );
+        for lane in ["ref", "fast"] {
+            let env = [("MLL_KERNEL_PATH", lane)];
+            let (code, stdout, stderr) = run_in(&dir, "s.mll", &src, &[], &env);
+            assert_eq!(code, 0, "{lane} {ty}: {stdout:?} {stderr:?}");
+            let t = snapshot_ints(&stdout, "t = sample(");
+            assert_eq!(t.len(), rows, "{lane} {ty}: {stdout:?}");
+            assert_eq!(snapshot_ints(&stdout, "y = sample("), t, "{lane} {ty}");
+            // `w` không nạp nên hàng i là [2i + 1, 2i + 2].
+            let want: Vec<String> = t
+                .iter()
+                .map(|i| format!("{}.0 {}.0", 2 * i + 1, 2 * i + 2))
+                .collect();
+            let line = format!("x = embedding(y, w): [{}]", want.join("; "));
+            assert!(stdout.contains(&line), "{lane} {ty}: {line:?} {stdout:?}");
+        }
+    }
+}
+
 #[test]
 fn sample_top_k_one_inside_sequence_equals_greedy_chain() {
     let dir = CaseDir::new("topk1_seq");

@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "g1/matmul.h"
+#include "ref/matmul.h"
 #include "gpu/shaders/matmul_ftz_spv.h"
 #include "gpu/shaders/matmul_spv.h"
 #include "gpu/vk_abi.h"

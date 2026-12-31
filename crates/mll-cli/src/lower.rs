@@ -9,6 +9,7 @@
 //! Thứ tự các phép kiểm, trong từng hàm lẫn giữa các hàm, là một phần của hành
 //! vi: chương trình sai nhiều chỗ báo lỗi gặp đầu tiên.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
@@ -307,10 +308,7 @@ impl<'a> Lowering<'a> {
                     &mut self.declared,
                     &mut self.calls,
                     &mut self.vocabs,
-                    RankInfo {
-                        ranks: &self.ranks,
-                        typed_fields: &self.typed_fields,
-                    },
+                    &self.ranks,
                 )?;
             }
             Stmt::AssignPair { targets, value, .. } => {
@@ -1049,27 +1047,20 @@ fn check_tok_values(
     Ok(())
 }
 
-/// Thông tin hạng mà một số op đọc khi hạ: bảng hạng ngữ nghĩa và tên các
-/// field đã khai kiểu.
-#[derive(Clone, Copy)]
-struct RankInfo<'a> {
-    ranks: &'a HashMap<String, SemRank>,
-    typed_fields: &'a HashSet<String>,
-}
-
-/// Phép gán `dest = ...`: op dạng hàm hoặc phép toán hai ngôi.
+/// Phép gán `dest = ...`: op dạng hàm hoặc phép toán hai ngôi. `ranks` là bảng
+/// hạng ngữ nghĩa mà một số op đọc khi hạ.
 fn lower_assign(
     target: &Expr,
     value: &Expr,
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
     vocabs: &mut IndexVocabs,
-    info: RankInfo<'_>,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     let dest = expr_name(target)?;
     if let ExprKind::Call { callee, args } = &value.kind {
         let callee_name = expr_name(callee)?;
-        return lower_call(&callee_name, dest, args, declared, calls, vocabs, info);
+        return lower_call(&callee_name, dest, args, declared, calls, vocabs, ranks);
     }
     lower_operator(dest, value, declared, calls)
 }
@@ -1083,7 +1074,7 @@ fn lower_call(
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
     vocabs: &mut IndexVocabs,
-    info: RankInfo<'_>,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     match callee_name {
         "cast" => lower_cast(dest, args, declared, calls),
@@ -1092,13 +1083,13 @@ fn lower_call(
         "sum" => lower_reduce(ReduceKind::Sum, callee_name, dest, args, declared, calls),
         "mean" => lower_reduce(ReduceKind::Mean, callee_name, dest, args, declared, calls),
         "max" => lower_reduce(ReduceKind::Max, callee_name, dest, args, declared, calls),
-        "argmax" => lower_argmax(dest, args, declared, calls),
-        "embedding" => lower_embedding(dest, args, declared, calls, vocabs, info.ranks),
-        "cross_entropy" => lower_cross_entropy(dest, args, declared, calls, vocabs, info.ranks),
+        "argmax" => lower_argmax(dest, args, declared, calls, ranks),
+        "embedding" => lower_embedding(dest, args, declared, calls, vocabs, ranks),
+        "cross_entropy" => lower_cross_entropy(dest, args, declared, calls, vocabs, ranks),
         "masked_fill" => lower_masked_fill(dest, args, declared, calls),
         "rope" => lower_rope(dest, args, declared, calls),
         "dense_attention" => lower_dense_attention(dest, args, declared, calls),
-        "sample" => lower_sample(dest, args, declared, calls, info),
+        "sample" => lower_sample(dest, args, declared, calls, ranks),
         "copy" => lower_copy(dest, args, declared, calls),
         "paged_attention" => lower_paged_attention(dest, args, declared, calls),
         "scale" => lower_scalar(
@@ -1466,13 +1457,16 @@ fn lower_reduce(
 /// Argmax dạng hàm: `dest = argmax(x)` đúng một đối số tên thuần đã khai
 /// báo, nguồn phải 2-D f32 (scalar/dtype khác -> unsupported như mẫu reduce;
 /// rows/cols nhận mọi giá trị kể cả 0 — x rỗng sẽ lỗi typed ở execute qua
-/// kernel E_INDEX, không reject ở đây). Đích là scalar i64 mới hoặc đã khai báo
-/// `i64[]` (đích `f32[]` hay 2-D đã khai báo -> U-0203 qua tam chốt).
+/// kernel E_INDEX, không reject ở đây). Tên mới là scalar i64; tên đã có, i64 và
+/// đúng một phần tử (như `y = sample(x, ...)`), giữ hạng của nó, cùng luật với
+/// [`lower_sample`]. Đích khác dtype hay khác số phần tử -> U-0203 qua tam chốt;
+/// field khai kiểu mà không phải `i64[]` đã bị typeck chặn trước khi hạ.
 fn lower_argmax(
     dest: String,
     args: &[Expr],
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     if args.len() != 1 {
         return Err(unsupported(format!(
@@ -1497,6 +1491,17 @@ fn lower_argmax(
         )));
     }
     let (x_rows, x_cols) = (xt.rows, xt.cols);
+    // Giá trị đang có của tên: chính ô đích, hay phiên bản liền trước ([`versions`])
+    // khi lần gán này mở phiên bản mới.
+    let current = if declared.contains_key(&dest) {
+        Cow::Borrowed(dest.as_str())
+    } else {
+        versions::previous(&dest)
+    };
+    let (dest_ndim, dest_rank) = declared
+        .get(&*current)
+        .filter(|t| (t.dtype, t.rows, t.cols) == (DType::I64, 1, 1))
+        .map_or((0, None), |t| (t.ndim, ranks.get(&*current).copied()));
     if let Some(existing) = declared.get(&dest) {
         require_dest_shape_dtype(
             &dest,
@@ -1507,7 +1512,7 @@ fn lower_argmax(
             1,
             1,
             DType::I64,
-            0,
+            dest_ndim,
         )?;
     }
     calls.push(LoweredCall::Argmax {
@@ -1515,6 +1520,8 @@ fn lower_argmax(
         x: x_name,
         rows: x_rows,
         cols: x_cols,
+        dest_ndim,
+        dest_rank,
     });
     declared.insert(
         dest,
@@ -1522,7 +1529,7 @@ fn lower_argmax(
             rows: 1,
             cols: 1,
             dtype: DType::I64,
-            ndim: 0,
+            ndim: dest_ndim,
         },
     );
     Ok(())
@@ -2098,7 +2105,7 @@ fn lower_sample(
     args: &[Expr],
     declared: &mut HashMap<String, DeclaredTensor>,
     calls: &mut Vec<LoweredCall>,
-    info: RankInfo<'_>,
+    ranks: &HashMap<String, SemRank>,
 ) -> Result<(), DriverFailure> {
     if args.len() != 4 {
         return Err(unsupported(format!(
@@ -2128,23 +2135,18 @@ fn lower_sample(
             "sample with top_k = 1 lowers to argmax, which needs logits {logits_name} with exactly one row (found {rows} rows)"
         )));
     }
-    // Greedy vào field khai kiểu một phần tử giữ hạng đã khai, cả ở phiên bản mới
-    // ([`versions`]) của field đó.
-    let base = versions::base(&dest);
-    let typed_ndim = declared
-        .get(&*base)
-        .filter(|t| {
-            info.typed_fields.contains(&*base) && (t.dtype, t.rows, t.cols) == (DType::I64, 1, 1)
-        })
+    // Đích đã có (khai kiểu hay gán trước đó, như `y = argmax(x)`) và chứa đúng
+    // `rows` phần tử i64 thì giữ hạng của nó, cả ở phiên bản mới ([`versions`]):
+    // mọi phiên bản của một tên cùng shape. Tên mới nhận hạng mặc định.
+    let known_ndim = declared
+        .get(&*versions::base(&dest))
+        .filter(|t| (t.dtype, t.rows, t.cols) == (DType::I64, rows, 1))
         .map(|t| t.ndim);
-    let dest_ndim = match (top_k, info.ranks.get(&logits_name)) {
-        (1, rank) => typed_ndim.unwrap_or(match rank {
-            Some(SemRank::Row | SemRank::Vector) => 0,
-            Some(SemRank::Stacked { .. }) => 2,
-            None => 1,
-        }),
+    let dest_ndim = known_ndim.unwrap_or(match (top_k, ranks.get(&logits_name)) {
+        (1, Some(SemRank::Row | SemRank::Vector)) => 0,
+        (1, None) => 1,
         _ => 2,
-    };
+    });
     if let Some(existing) = declared.get(&dest) {
         require_dest_shape_dtype(
             &dest,

@@ -2607,7 +2607,7 @@ fn step_plan_runner_all_sample_executes_and_refused_typed_elsewhere() {
         TensorSpec, plan_step_calls,
     };
     use std::ffi::c_void;
-    // Kỳ vọng độc lập (tự triển khai lại SplitMix64 của g5/sample.h:28-36
+    // Kỳ vọng độc lập (tự triển khai lại SplitMix64 của ref/sample.h:28-36
     // bằng script nháp ngoài repo, rồi softmax tay; KHÔNG suy từ đầu ra
     // kernel): seed 42 cho hai hàng liên tiếp
     //   z1 = 0xbdd732262feb6e95 -> u1 = (z1 >> 11) * 2^-53 = 0.7415648787718233

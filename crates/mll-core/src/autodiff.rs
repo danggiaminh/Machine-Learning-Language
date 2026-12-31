@@ -6,8 +6,8 @@
 //!   control flow, không có view, không có tensor dùng lại làm đầu ra của
 //!   hai op khác nhau.
 //! - Mỗi biến thể của [`ForwardOp`] trừ `Opaque` ánh xạ tới đúng một kernel
-//!   đã có ([`ForwardOp::backward_kernel`]): kernel backward Nhóm 6
-//!   (`csrc/g6`) cho matmul, rmsnorm, layernorm, softmax, silu, gelu, cross
+//!   đã có ([`ForwardOp::backward_kernel`]): kernel backward
+//!   (`csrc/backward`) cho matmul, rmsnorm, layernorm, softmax, silu, gelu, cross
 //!   entropy, binary, reduce, embedding, masked_fill, rope, dense attention;
 //!   kernel sẵn có `mll_copy`, `mll_cast`, `mll_scale` cho `Identity`, `Cast`,
 //!   `Scale`. Module không tự suy diễn công thức đạo hàm.
@@ -50,7 +50,7 @@ use std::fmt;
 pub type TensorId = u32;
 
 /// Loại phép toán nhị phân từng phần tử của [`ForwardOp::Binary`].
-/// Một biến thể cho mỗi kernel riêng ở `csrc/g6/binary_bwd.h`
+/// Một biến thể cho mỗi kernel riêng ở `csrc/backward/binary_bwd.h`
 /// (`mll_add_backward`, `mll_sub_backward`, `mll_mul_backward`,
 /// `mll_div_backward`); công thức grad từng phần tử chép đúng header đó:
 ///
@@ -75,7 +75,7 @@ pub enum BinaryKind {
 }
 
 /// Loại phép rút gọn toàn tensor về một vô hướng của [`ForwardOp::Reduce`].
-/// Mỗi loại một kernel riêng ở `csrc/g6/reduce_bwd.h`: `mll_sum_backward`,
+/// Mỗi loại một kernel riêng ở `csrc/backward/reduce_bwd.h`: `mll_sum_backward`,
 /// `mll_mean_backward`, `mll_max_backward`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReduceGradKind {

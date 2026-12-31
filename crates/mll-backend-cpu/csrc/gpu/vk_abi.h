@@ -1,6 +1,6 @@
 /*
  * vk_abi.h: phần Vulkan 1.0 (cùng hai extension hỏi và bật float controls) mà vk_matmul.c dùng,
- * khai báo tay như cblas ở g1/matmul.c, nên build không cần Vulkan SDK hay header. Tên kiểu và hằng có tiền tố mll_/MLL_ để chương trình kiểm có
+ * khai báo tay như cblas ở ref/matmul.c, nên build không cần Vulkan SDK hay header. Tên kiểu và hằng có tiền tố mll_/MLL_ để chương trình kiểm có
  * thể include cả vulkan.h thật và so sizeof, offsetof, giá trị hằng.
  *
  * Handle dispatchable là con trỏ; handle non-dispatchable khai uint64_t (trên x86_64 và aarch64

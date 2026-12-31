@@ -17,8 +17,8 @@
 //! (crates/mll-core/src/plan/planner.rs: `MatmulOperandSpec{rows,cols,...}`,
 //! OwnBatched chưa bao giờ được chọn) nên StepPlan không biểu diễn được
 //! batch. Ca batch ở file này đi qua wrapper công khai
-//! `dispatch_matmul_checked` với descriptor 3D (kernel g1 hỗ trợ batch
-//! broadcast theo csrc/g1/matmul.h) và được ghi rõ như vậy trong report.
+//! `dispatch_matmul_checked` với descriptor 3D (kernel ref hỗ trợ batch
+//! broadcast theo csrc/ref/matmul.h) và được ghi rõ như vậy trong report.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};

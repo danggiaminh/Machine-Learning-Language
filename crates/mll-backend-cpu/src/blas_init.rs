@@ -189,7 +189,7 @@ const fn step(dtype: DType, form: Form, m: i64, n: i64, k: i64) -> WarmupStep {
 /// 512 → 128). Số thứ tự bước trong [`Detail`] là chỉ số ở đây cộng 1.
 ///
 /// Hai bước dạng `Dot` (1, 1, 512), tức bước 8 (f32) và bước 17 (f64), đi
-/// đường `cblas_?gemv` của `g1/matmul.c` (N == 1) thay `cblas_?gemm`.
+/// đường `cblas_?gemv` của `ref/matmul.c` (N == 1) thay `cblas_?gemm`.
 ///
 /// Bảy bước M = N = K = 512 (f32 NT, TN, TT; f64 NN, NT,
 /// TN, TT) thành 128. Vẫn đúng 17 bước, cùng thứ tự, dtype và dạng; các bước cỡ 4 và hai bước `Dot`

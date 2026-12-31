@@ -1,5 +1,5 @@
 //! Một bước AdamW f32 trong một lượt mã sinh ra, cùng công thức, thứ tự phép
-//! và hệ số như `csrc/g5/adamw.c` (không FMA) nên trùng bit với kernel C.
+//! và hệ số như `csrc/ref/adamw.c` (không FMA) nên trùng bit với kernel C.
 //!
 //! Grad không được ghi 0: backward ghi đè grad ở đóng góp đầu của mỗi bước nên
 //! không bước nào cần grad đã xoá, và báo cáo sau bước cuối còn in grad.

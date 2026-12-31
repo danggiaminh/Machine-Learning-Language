@@ -137,7 +137,7 @@ fn binary_mul_same_leaf_twice_gives_two_contributions() {
     // ga += gy * b và gb += gy * a; với a == b == x mỗi phần tử nhận
     // hai đóng góp gy*x_j cộng dồn vào x (Primary trước, Secondary sau,
     // theo thứ tự vai trò của kernel). Autodiff chỉ sinh cấu trúc đóng
-    // góp; phép nhân/cộng số học nằm trong kernel g6.
+    // góp; phép nhân/cộng số học nằm trong kernel backward.
     let mut g = Graph::new();
     let x = g.leaf();
     let loss = g.push(ForwardOp::Binary {

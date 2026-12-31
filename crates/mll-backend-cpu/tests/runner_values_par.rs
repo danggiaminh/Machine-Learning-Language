@@ -124,7 +124,7 @@ fn binary_test_data(n: usize) -> (Vec<f32>, Vec<f32>) {
 }
 
 // ---------------------------------------------------------------------------
-// Tiện ích backward g6 và chuỗi backward (kỳ vọng tính naive bằng f64).
+// Tiện ích backward và chuỗi backward (kỳ vọng tính naive bằng f64).
 // ---------------------------------------------------------------------------
 
 fn g6_pad(v: &[i64]) -> [i64; 8] {
@@ -1050,7 +1050,7 @@ fn backward_chain_diamond_accumulates_into_leaf() {
 
     // Gy = [[1,0],[0,0]] (seed phần tử đầu). grad_h1 = Gy @ h2^T,
     // grad_h2 = h1^T @ Gy; grad_x = softmax_bwd(x, grad_h2) cộng
-    // silu_bwd(x, grad_h1) theo biểu thức của header g6 tương ứng.
+    // silu_bwd(x, grad_h1) theo biểu thức của header backward tương ứng.
     let gy = [1.0f64, 0.0, 0.0, 0.0];
     let mut exp_h1 = [0.0f64; 4];
     let mut exp_h2 = [0.0f64; 4];

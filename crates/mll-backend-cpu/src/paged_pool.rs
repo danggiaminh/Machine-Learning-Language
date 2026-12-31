@@ -24,11 +24,11 @@
 //! Hỏng ở bước 3–5 thì đóng fd: file đã unlink nên trang shmem được trả, không sót fd hay ánh xạ.
 //! View thêm (double-mmap) chỉ tạo qua [`PoolMemory::map_view`]; mặc định không có.
 //!
-//! Trước MỖI lời gọi kernel g3, dispatcher gọi [`PoolMemory::check_call`]: đổi khoảng byte
+//! Trước MỖI lời gọi kernel paged, dispatcher gọi [`PoolMemory::check_call`]: đổi khoảng byte
 //! `[lo, hi)` (như `mll_tensor_byte_range`) của từng descriptor và của ws sang khoảng file-offset
 //! qua bảng view `{vaddr, len, memfd, file_off}`. Khoảng của out, inout hoặc ws giao khoảng của
 //! toán hạng khác thì trả X-0230 và bên gọi không gọi kernel. Khoảng nằm ngoài mọi view (vùng
-//! anonymous MAP_PRIVATE) được bỏ qua. Hai input được chồng nhau (đều chỉ đọc, như header g3).
+//! anonymous MAP_PRIVATE) được bỏ qua. Hai input được chồng nhau (đều chỉ đọc, như header paged).
 //!
 //! Mã ([`PoolError::code`] là ánh xạ duy nhất; errno → mã chỉ qua hàm thuần [`errno_code`]):
 //! - R-0111, kèm hàm và errno: lỗi syscall của pool với errno khác EINVAL, EBADF, EFAULT (ENOMEM,

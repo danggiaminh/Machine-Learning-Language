@@ -599,7 +599,7 @@ pub struct RopeOperandSpec {
 }
 
 /// Một lời gọi rope trong đồ thị: `out = rope(x, cos, sin, heads)` (half-split
-/// như `g2/rope.h` trong từng head: nửa sau của mỗi head là nửa đầu đã quay).
+/// như `ref/rope.h` trong từng head: nửa sau của mỗi head là nửa đầu đã quay).
 /// `out` cùng shape và elem với `x`; `heads >= 1` và `x.cols` là bội dương của
 /// `2 * heads` (`x.cols / heads` là chiều cuối D của kernel); `cos`/`sin` dùng
 /// chung cho mọi head, có `cols == x.cols / heads / 2` và `rows == 1` hoặc
@@ -635,7 +635,7 @@ pub struct EffectiveRope {
 /// Planner chỉ biết kích thước phần tử theo byte, không biết dtype thật:
 /// `x` elem thuộc {1, 2, 4, 8} (elem 1 ở mức planner bao gồm bool — kernel
 /// `mll_argmax` từ chối bool bằng `MLL_E_UNSUPPORTED` ở runner, không phải
-/// ở planner; xem hợp đồng `g5/select.h`), còn `out` elem phải bằng 8
+/// ở planner; xem hợp đồng `ref/select.h`), còn `out` elem phải bằng 8
 /// (i64). Toán hạng ra của argmax mã hoá scalar bằng `rows == 1 && cols == 1`
 /// với stride `(1, 1)` (numel 1, size 8 byte); kernel binding là tensor 0-D
 /// (ndim=0) — quy tắc scalar-out được kiểm ở mức spec tại đây.
@@ -2031,7 +2031,7 @@ fn operand_numel_bytes(
 
 /// Elem đích của bản copy vật liệu hoá đầu vào khi autocast bật,
 /// theo bảng cast đã đối chiếu với cast kernel
-/// (`mll-backend-cpu/csrc/g1/cast.h` + đường fast scalar fallback):
+/// (`mll-backend-cpu/csrc/ref/cast.h` + đường fast scalar fallback):
 /// đích `bf16`/`f16` từ nguồn rộng hơn (elem 4 = f32, elem 8 = f64 trong
 /// miền matmul kernel nhận — nguyên i64/i32/i8/bool là
 /// `MLL_E_UNSUPPORTED` ở `matmul.h`) được làm tròn RNE một lần từ giá trị
@@ -3687,7 +3687,7 @@ fn norm_weight_stride_accepted(cols: u64, stride0: i64, stride1: i64) -> bool {
 /// D lớn nhất của layernorm f64 (D = số cột của x) mà kernel nhận, 2^25.
 ///
 /// Bản Rust của `MLL_LN_MAX_D_F64` trong
-/// `crates/mll-backend-cpu/csrc/g2/norm.h` (bước 5a: D lớn hơn trả
+/// `crates/mll-backend-cpu/csrc/ref/norm.h` (bước 5a: D lớn hơn trả
 /// `MLL_E_UNSUPPORTED`, kể cả khi `numel(out) = 0`); hai bên phải khớp.
 /// Planner từ chối trước bằng `NormShape`. `mll-core` không link C nên không
 /// đọc được macro; test `crates/mll-backend-cpu/tests/norm_limit.rs` nối hai
@@ -3697,7 +3697,7 @@ pub const LAYERNORM_MAX_D_F64: u64 = 1 << 25;
 /// D lớn nhất của layernorm f32, bf16 và f16 mà kernel nhận, 2^29.
 ///
 /// Bản Rust của `MLL_LN_MAX_D_F32` trong
-/// `crates/mll-backend-cpu/csrc/g2/norm.h`; cùng quy ước với
+/// `crates/mll-backend-cpu/csrc/ref/norm.h`; cùng quy ước với
 /// [`LAYERNORM_MAX_D_F64`].
 pub const LAYERNORM_MAX_D_F32: u64 = 1 << 29;
 

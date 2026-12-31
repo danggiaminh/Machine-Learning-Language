@@ -1402,6 +1402,41 @@ fn op_sample_drops_last_dim_and_checks_element_count() {
     );
 }
 
+/// `y` không khai kiểu mà đã là vô hướng i64 (từ `argmax`) giữ hạng đó khi gán lại
+/// bằng `sample` một phần tử: `embedding(y, w)` cho `[D]`, không phải `[1, D]`.
+#[test]
+fn one_element_sample_over_a_scalar_name_keeps_the_scalar_rank() {
+    let fields = "        row: f32[1, 4]\n        two: f32[2, 4]\n        w: f32[4, 2]\n        v: f32[2, 4]\n";
+    let over = "        y = argmax(row)\n        y = sample(row, 1.0, 0, 42)\n        z = embedding(y, w)\n";
+    assert_clean(&train_src(fields, over));
+    let matmul = format!("{over}        o = z @ v\n");
+    assert_only_code(&train_src(fields, &matmul), "U-0203");
+    // Đối chứng: tên mới, và `sample` nhiều hàng, nhận hạng của `sample`.
+    let fresh = matmul.replace("        y = argmax(row)\n", "");
+    assert_clean(&train_src(fields, &fresh));
+    let rows = matmul.replace("sample(row", "sample(two");
+    assert_clean(&train_src(fields, &rows));
+}
+
+/// Chiều ngược lại: `argmax` gán lại tên đang là i64 một phần tử giữ hạng của tên,
+/// nên `embedding(y, w)` cho `[1, D]` và `@` nhận được; field khai kiểu thì không nới.
+#[test]
+fn argmax_over_a_one_element_name_keeps_its_rank() {
+    let fields = "        row: f32[1, 4]\n        two: f32[2, 4]\n        w: f32[4, 2]\n        v: f32[2, 4]\n";
+    let over = "        y = sample(row, 1.0, 0, 42)\n        y = argmax(row)\n        z = embedding(y, w)\n        o = z @ v\n";
+    assert_clean(&train_src(fields, over));
+    // Đối chứng: tên mới, tên hai phần tử và tên khác dtype nhận vô hướng của `argmax`.
+    let fresh = over.replace("        y = sample(row, 1.0, 0, 42)\n", "");
+    assert_only_code(&train_src(fields, &fresh), "U-0203");
+    let rows = over.replace("sample(row", "sample(two");
+    assert_only_code(&train_src(fields, &rows), "U-0203");
+    let float = over.replace("sample(row, 1.0, 0, 42)", "sum(row)");
+    assert_only_code(&train_src(fields, &float), "U-0203");
+    let typed = format!("{fields}        y: i64[1]\n");
+    let assign = "        y = argmax(row)\n";
+    assert_only_code(&train_src(&typed, assign), "U-0203");
+}
+
 #[test]
 fn op_sample_from_1d_and_single_row_gives_scalar() {
     let vec_fields = "    v: f32[5]\n";

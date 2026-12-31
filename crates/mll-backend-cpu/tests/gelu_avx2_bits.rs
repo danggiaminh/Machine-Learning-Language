@@ -1,4 +1,4 @@
-//! GELU của làn fast (`mll_gelu_avx2`, fast/avx2/act.c) phải trùng từng byte với
+//! GELU của làn fast (`mll_gelu_avx2`, fast/act.c) phải trùng từng byte với
 //! làn ref (`mll_gelu`) trên mọi miền của erff: a = x/√2 dưới 2^-28, dưới 0.84375,
 //! dưới 1.25, dưới 1/0.35, dưới 6 và từ 6 trở lên. Giá trị đặc biệt (±0, subnormal,
 //! ±vô cùng, NaN) nằm trong cùng lô 8 với giá trị hữu hạn; hàng dài 1..20; stride

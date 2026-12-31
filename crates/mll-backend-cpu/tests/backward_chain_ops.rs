@@ -2501,7 +2501,7 @@ fn case_matmul_autocast_workspace_short() {
 }
 
 /// Shape (m, k, n) có một chiều bằng 1 để lời gọi con của backward đi đường gemv (nhánh
-/// M == 1 hoặc N == 1 của `mm_gemv_plan`, g1/matmul.c). grad_a = grad_out·bᵀ là lời gọi (m, n, k)
+/// M == 1 hoặc N == 1 của `mm_gemv_plan`, ref/matmul.c). grad_a = grad_out·bᵀ là lời gọi (m, n, k)
 /// = (M, K, N); grad_b = aᵀ·grad_out là (K, N, M). Vậy (1,3,4): grad_a đi gemv (M == 1), grad_b
 /// đi gemm; (2,3,1): grad_b đi gemv (N == 1), grad_a đi gemm; (2,1,4): cả hai đi gemv (K == 1).
 const GEMV_SHAPES: [(usize, usize, usize); 3] = [(1, 3, 4), (2, 3, 1), (2, 1, 4)];

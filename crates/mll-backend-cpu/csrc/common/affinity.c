@@ -1,6 +1,6 @@
 /*
  * common/affinity.c: đếm lõi vật lý theo topology sysfs và CPU affinity của tiến
- * trình cho ngân sách luồng. Nguyên mẫu ở g1/matmul.h (tên mll_matmul_avx2_* giữ
+ * trình cho ngân sách luồng. Nguyên mẫu ở ref/matmul.h (tên mll_matmul_avx2_* giữ
  * nguyên, không dùng lệnh AVX2 nào).
  *
  * File nằm ngoài csrc/fast/ nên biên dịch bằng cflags.txt (không -mavx2): các hàm
@@ -10,7 +10,7 @@
 /* _GNU_SOURCE cho cpu_set_t/sched_getaffinity (glibc ẩn các khai báo này dưới
  * -std=c11 thuần). */
 #define _GNU_SOURCE 1
-#include "g1/matmul.h"
+#include "ref/matmul.h"
 
 #include <dirent.h>
 #include <errno.h>

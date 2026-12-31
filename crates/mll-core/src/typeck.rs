@@ -1656,15 +1656,18 @@ impl Scope {
     }
 
     /// Gán `found` lên `name`: tên có chú thích đòi khớp dtype và shape rồi
-    /// giữ kiểu chú thích; tên step nhận kiểu mới.
+    /// giữ kiểu chú thích; tên step nhận kiểu mới, trừ khi `sample` hay `argmax`
+    /// ghi một phần tử vào tên đang là i64 một phần tử: tên giữ hạng đang có, như
+    /// driver (`sample` vào `[1, 1]` thì vẫn nhận kiểu mới).
     fn assign(
         &mut self,
         name: &str,
         found: TensorType,
-        from_sample: bool,
+        value: &Expr,
         span: Span,
         errors: &mut Vec<TypeError>,
     ) {
+        let from_sample = is_call_to(value, "sample");
         match self.declared.get(name).cloned() {
             Some(declared) => {
                 if let Err(err) = check_assign_type(span, &declared, &found, from_sample) {
@@ -1672,24 +1675,34 @@ impl Scope {
                 }
                 self.bind(name, declared);
             }
-            None => self.bind(name, found),
+            None => {
+                let one =
+                    |t: &TensorType| t.dtype == DType::I64 && t.shape.iter().all(DimType::is_one);
+                let kept = self.env.get(name).filter(|t| {
+                    (from_sample && t.ndim() < 2 || is_call_to(value, "argmax"))
+                        && one(&found)
+                        && one(t)
+                        && !self.unknown.contains(name)
+                });
+                let ty = kept.cloned().unwrap_or(found);
+                self.bind(name, ty);
+            }
         }
     }
 }
 
-/// Giá trị là `sample(...)` (có thể bọc `keep`): driver coi `[r]` là
-/// `[r, 1]`.
-fn is_sample_call(expr: &Expr) -> bool {
+/// Giá trị là `op(...)` (có thể bọc `keep`).
+fn is_call_to(expr: &Expr, op: &str) -> bool {
     match &expr.kind {
-        ExprKind::Keep(inner) => is_sample_call(inner),
-        ExprKind::Call { callee, .. } => call_name(callee) == Some("sample"),
+        ExprKind::Keep(inner) => is_call_to(inner, op),
+        ExprKind::Call { callee, .. } => call_name(callee) == Some(op),
         _ => false,
     }
 }
 
 /// Kiểu giá trị khớp kiểu đích: cùng dtype và shape. Kết quả `sample` nhận
 /// thêm đích cùng shape sau khi bỏ các chiều tĩnh bằng 1 (`i64[r, 1]`,
-/// `i64[]` cho một phần tử).
+/// `i64[]` cho một phần tử): driver coi `[r]` là `[r, 1]`.
 fn check_assign_type(
     span: Span,
     declared: &TensorType,
@@ -1788,7 +1801,7 @@ fn check_stmts(scope: &mut Scope, stmts: &[Stmt], top_level: bool, errors: &mut 
                                 field.span,
                                 &declared,
                                 &found,
-                                is_sample_call(value),
+                                is_call_to(value, "sample"),
                             ) {
                                 errors.push(err);
                             }
@@ -1823,9 +1836,7 @@ fn check_stmts(scope: &mut Scope, stmts: &[Stmt], top_level: bool, errors: &mut 
                     continue;
                 };
                 match result {
-                    Ok(Some(found)) => {
-                        scope.assign(name, found, is_sample_call(value), *span, errors)
-                    }
+                    Ok(Some(found)) => scope.assign(name, found, value, *span, errors),
                     Ok(None) => scope.poison(name),
                     Err(err) => {
                         errors.push(err);
@@ -1850,8 +1861,8 @@ fn check_stmts(scope: &mut Scope, stmts: &[Stmt], top_level: bool, errors: &mut 
                 };
                 match result {
                     Ok(Some((values, indices))) if targets.len() == 2 => {
-                        scope.assign(&targets[0].name, values, false, targets[0].span, errors);
-                        scope.assign(&targets[1].name, indices, false, targets[1].span, errors);
+                        scope.assign(&targets[0].name, values, value, targets[0].span, errors);
+                        scope.assign(&targets[1].name, indices, value, targets[1].span, errors);
                     }
                     Ok(_) => targets.iter().for_each(|t| scope.poison(&t.name)),
                     Err(err) => {

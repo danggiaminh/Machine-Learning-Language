@@ -1,20 +1,20 @@
 //! Khai báo FFI Rust cho kernel C đã đóng của backend CPU.
 //!
 //! Mỗi khai báo chép đúng chữ ký trong header tương ứng dưới
-//! `csrc/g1|g2|g3|g4`: thứ tự tham số output, input, tham số vô
+//! `csrc/ref`, `csrc/backward`, `csrc/gpu`: thứ tự tham số output, input, tham số vô
 //! hướng, cuối cùng `ws`/`ws_bytes`. Kiểu `MllTensor`/`MllStatus` lấy từ
 //! [`crate::ffi`] — nguồn duy nhất cho descriptor và mã trạng thái, không
 //! chép lại. File này chỉ khai báo symbol thô; wrapper an toàn và cách gọi
 //! theo offset thuộc dispatcher.
 //!
-//! Nhóm 5 (g5) đã có reduce, cross-entropy, select, adamw, amp_unscale và sample; nhóm 6
-//! (g6, backward) có matmul_backward và các op backward khác.
+//! `csrc/ref` có cả reduce, cross-entropy, select, adamw, amp_unscale và sample;
+//! `csrc/backward` có matmul_backward và các op backward khác.
 
 use crate::ffi::{MllStatus, MllTensor};
 use core::ffi::c_void;
 
 unsafe extern "C" {
-    // ---- Nhóm 1 (csrc/g1) ----
+    // ---- csrc/ref và csrc/fast: matmul, binary, scale_axpy, cast ----
 
     pub fn mll_matmul_workspace(
         out: *const MllTensor,
@@ -28,7 +28,7 @@ unsafe extern "C" {
         ws: *mut c_void,
         ws_bytes: usize,
     ) -> MllStatus;
-    // Mục mll_matmul_rows của `g1/matmul.h`: các hàng [row_begin, row_end) của
+    // Mục mll_matmul_rows của `ref/matmul.h`: các hàng [row_begin, row_end) của
     // `mll_matmul`, cùng chuỗi kiểm và cùng mã; ngoài vùng chia được trả MLL_E_UNSUPPORTED và không
     // ghi. Thứ tự tham số như các khai báo khác, hai tham số vô hướng của khoảng hàng đứng
     // sau `ws`/`ws_bytes` đúng như chữ ký C.
@@ -41,8 +41,8 @@ unsafe extern "C" {
         row_begin: i64,
         row_end: i64,
     ) -> MllStatus;
-    // Đường fast tự viết (`fast/avx2/matmul.c`): chữ ký DPS như cặp ref
-    // ở trên (`g1/matmul.h`).
+    // Đường fast tự viết (`fast/matmul.c`): chữ ký DPS như cặp ref
+    // ở trên (`ref/matmul.h`).
     pub fn mll_matmul_avx2_workspace(
         out: *const MllTensor,
         a: *const MllTensor,
@@ -55,9 +55,9 @@ unsafe extern "C" {
         ws: *mut c_void,
         ws_bytes: usize,
     ) -> MllStatus;
-    // Executor đa luồng đường fast (`fast/avx2/matmul.c`): mọi trạng thái
+    // Executor đa luồng đường fast (`fast/matmul.c`): mọi trạng thái
     // pool nằm trong fa_executor do caller cấp và sở hữu; chữ ký tại
-    // `g1/matmul.h`. Fa_executor là kiểu opaque phía Rust — repo dùng
+    // `ref/matmul.h`. Fa_executor là kiểu opaque phía Rust — repo dùng
     // `*mut c_void` cho mọi buffer trao đổi với C (xem các `ws` ở trên) nên
     // executor cũng đi bằng `*mut c_void`, không chế struct. Cặp không ctx ở
     // trên (`mll_matmul_avx2_workspace`/`mll_matmul_avx2`) luôn đơn luồng.
@@ -81,7 +81,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
     // Affinity và topology: định nghĩa tại `common/affinity.c` (làn ref), không nằm
-    // trong `fast/avx2/matmul.c`; chữ ký tại `g1/matmul.h`.
+    // trong `fast/matmul.c`; chữ ký tại `ref/matmul.h`.
     pub fn mll_matmul_avx2_affinity_mask_bytes() -> usize;
     pub fn mll_matmul_avx2_physical_cores() -> i32;
     pub fn mll_matmul_avx2_affinity_cores(mask: *mut c_void, mask_bytes: usize) -> i32;
@@ -235,7 +235,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 2 (csrc/g2) ----
+    // ---- csrc/ref và csrc/fast: embedding, norm, softmax, act, rope, masked_fill ----
 
     pub fn mll_embedding_avx2_workspace(
         out: *const MllTensor,
@@ -432,7 +432,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 3 (csrc/g3) ----
+    // ---- csrc/ref và csrc/fast: paged_kv_write, paged_attention, dense_attention ----
 
     pub fn mll_paged_kv_write_workspace(
         kv_cache: *const MllTensor,
@@ -517,7 +517,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 1 bổ sung (csrc/g1/compare) ----
+    // ---- csrc/ref/compare ----
 
     pub fn mll_minimum_avx2_workspace(
         out: *const MllTensor,
@@ -616,7 +616,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 5 (csrc/g5/reduce) ----
+    // ---- csrc/ref/reduce ----
 
     pub fn mll_sum_avx2_workspace(out: *const MllTensor, x: *const MllTensor) -> usize;
     pub fn mll_mean_avx2_workspace(out: *const MllTensor, x: *const MllTensor) -> usize;
@@ -661,7 +661,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 5 (csrc/g5/cross_entropy) ----
+    // ---- csrc/ref/cross_entropy ----
 
     pub fn mll_cross_entropy_avx2_workspace(
         out: *const MllTensor,
@@ -688,7 +688,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 5 (csrc/g5/select) ----
+    // ---- csrc/ref/select ----
 
     pub fn mll_argmax_workspace(out: *const MllTensor, x: *const MllTensor) -> usize;
     pub fn mll_argmax(
@@ -733,7 +733,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 5 (csrc/g5/adamw) ----
+    // ---- csrc/ref/adamw ----
 
     pub fn mll_adamw_step_avx2_workspace(
         param: *const MllTensor,
@@ -788,9 +788,9 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 5 (csrc/g5/amp_unscale) ----
+    // ---- csrc/ref/amp_unscale ----
     // `grad` và `found_inf` đều inout, nên không có tham số output riêng; chữ ký
-    // chép đúng `g5/amp_unscale.h`, lane fast cùng chữ ký.
+    // chép đúng `ref/amp_unscale.h`, lane fast cùng chữ ký.
 
     pub fn mll_amp_unscale_check_avx2_workspace(
         grad: *const MllTensor,
@@ -817,7 +817,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 5 (csrc/g5/sample) ----
+    // ---- csrc/ref/sample ----
 
     pub fn mll_sample_workspace(
         out: *const MllTensor,
@@ -836,7 +836,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/matmul_backward) ----
+    // ---- csrc/backward/matmul_backward ----
 
     pub fn mll_matmul_backward_workspace(
         grad_a: *const MllTensor,
@@ -855,7 +855,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
     /// Bước kiểm 1-8 và dựng plan của `mll_matmul_backward`, không ghi byte
-    /// nào (`g6/matmul_backward.h`).
+    /// nào (`backward/matmul_backward.h`).
     pub fn mll_matmul_backward_check(
         grad_a: *const MllTensor,
         grad_b: *const MllTensor,
@@ -866,7 +866,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/rmsnorm_bwd) ----
+    // ---- csrc/backward/rmsnorm_bwd ----
 
     pub fn mll_rmsnorm_backward_workspace(
         grad_x: *const MllTensor,
@@ -887,7 +887,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/softmax_bwd) ----
+    // ---- csrc/backward/softmax_bwd ----
 
     pub fn mll_softmax_backward_workspace(
         grad_x: *const MllTensor,
@@ -902,7 +902,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/silu_bwd) ----
+    // ---- csrc/backward/silu_bwd ----
 
     pub fn mll_silu_backward_workspace(
         grad_x: *const MllTensor,
@@ -929,7 +929,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/cross_entropy_backward) ----
+    // ---- csrc/backward/cross_entropy_backward ----
 
     pub fn mll_cross_entropy_backward_workspace(
         grad_logits: *const MllTensor,
@@ -946,7 +946,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/binary_bwd) ----
+    // ---- csrc/backward/binary_bwd ----
 
     pub fn mll_add_backward_workspace(
         grad_a: *const MllTensor,
@@ -1045,7 +1045,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/reduce_bwd) ----
+    // ---- csrc/backward/reduce_bwd ----
 
     pub fn mll_sum_backward_workspace(
         grad_x: *const MllTensor,
@@ -1084,7 +1084,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/view_bwd) ----
+    // ---- csrc/backward/view_bwd ----
 
     pub fn mll_view_backward_workspace(
         grad_x: *const MllTensor,
@@ -1101,7 +1101,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/embedding_bwd) ----
+    // ---- csrc/backward/embedding_bwd ----
 
     pub fn mll_embedding_backward_workspace(
         grad_weight: *const MllTensor,
@@ -1118,7 +1118,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/gelu_bwd) ----
+    // ---- csrc/backward/gelu_bwd ----
 
     pub fn mll_gelu_backward_workspace(
         grad_x: *const MllTensor,
@@ -1133,7 +1133,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/masked_fill_bwd) ----
+    // ---- csrc/backward/masked_fill_bwd ----
 
     pub fn mll_masked_fill_backward_workspace(
         grad_x: *const MllTensor,
@@ -1150,7 +1150,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/rope_bwd) ----
+    // ---- csrc/backward/rope_bwd ----
 
     pub fn mll_rope_backward_workspace(
         grad_x: *const MllTensor,
@@ -1169,7 +1169,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/layernorm_bwd) ----
+    // ---- csrc/backward/layernorm_bwd ----
 
     pub fn mll_layernorm_backward_workspace(
         grad_x: *const MllTensor,
@@ -1194,7 +1194,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 6 (csrc/g6/dense_attention_bwd) ----
+    // ---- csrc/backward/dense_attention_bwd ----
 
     pub fn mll_dense_attention_backward_workspace(
         grad_q: *const MllTensor,
@@ -1219,7 +1219,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
     /// Đường nhanh của `mll_dense_attention_backward`
-    /// (csrc/fast/avx2/dense_attention_backward.c): cùng chữ ký và
+    /// (csrc/fast/dense_attention_backward.c): cùng chữ ký và
     /// workspace với ref; ngoài phạm vi thân vector f32 thì chạy chính ref.
     pub fn mll_dense_attention_backward_avx2_workspace(
         grad_q: *const MllTensor,
@@ -1244,7 +1244,7 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
-    // ---- Nhóm 4 (csrc/g4) ----
+    // ---- csrc/ref/copy ----
 
     pub fn mll_copy_workspace(out: *const MllTensor, src: *const MllTensor) -> usize;
     pub fn mll_copy(

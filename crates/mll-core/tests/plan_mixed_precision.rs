@@ -2,8 +2,8 @@
 //! và chính sách planner chèn cast quanh matmul.
 //!
 //! Bảng phép cast của planner (đối chiếu cast kernel hiện hành ở
-//! `mll-backend-cpu/csrc/g1/cast.h` và đường fast scalar fallback ở
-//! `mll-backend-cpu/csrc/fast/avx2/cast.c`): đích thuộc {bf16, f16} từ
+//! `mll-backend-cpu/csrc/ref/cast.h` và đường fast scalar fallback ở
+//! `mll-backend-cpu/csrc/fast/cast.c`): đích thuộc {bf16, f16} từ
 //! nguồn rộng hơn (elem 4 = f32, elem 8 = f64 trong miền matmul kernel
 //! nhận) làm tròn RNE một lần từ giá trị chính xác — kể cả f64->f16,
 //! không đi qua trung gian f32 hai lần. Nguồn nửa (elem 2, gồm cả nửa

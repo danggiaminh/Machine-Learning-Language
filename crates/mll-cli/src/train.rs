@@ -18,7 +18,7 @@
 //! rồi unscale grad của mọi tham số với `1.0 / loss_scale` và cùng cờ; cờ bật
 //! thì bỏ bước (tham số, m, v, t giữ nguyên) và in
 //! `step k: update skipped: non-finite gradients`; không thì AdamW cho từng
-//! tham số với `step = t` (số bước đã cập nhật, `csrc/g5/adamw.h` dùng
+//! tham số với `step = t` (số bước đã cập nhật, `csrc/ref/adamw.h` dùng
 //! t + 1), rồi `t += 1`. `loss_scale` bằng 1.0 hay vắng thì không unscale,
 //! không kiểm hữu hạn. Adam đi cùng kernel với `weight_decay = 0` (schema
 //! chặn giá trị khác).

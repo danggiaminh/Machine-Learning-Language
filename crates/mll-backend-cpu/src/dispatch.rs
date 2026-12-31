@@ -208,7 +208,7 @@ fn matmul_thread_budget(affinity: i32, limit: usize) -> i32 {
 /// gọi thẳng `dispatch_matmul_fast_checked` vốn đã ensure không qua cổng.
 ///
 /// Buffer KHÔNG BAO GIỜ được giải phóng: pool nền của executor giữ con trỏ
-/// tới nó tới hết tiến trình (g1/matmul.h, hợp đồng ctx: "ctx đó không bao
+/// tới nó tới hết tiến trình (ref/matmul.h, hợp đồng ctx: "ctx đó không bao
 /// giờ được giải phóng sau khi đã chạy đa luồng"), nên storage bị rò cố ý
 /// đúng một lần cho cả tiến trình.
 fn ensure_matmul_avx2_executor_once() {
@@ -310,9 +310,9 @@ pub(crate) fn affinity_physical_cores() -> i32 {
 /// Chốt OpenBLAS của tiến trình. Mọi lời gọi tới
 /// OpenBLAS trong dispatch giữ chốt suốt lời gọi: `mll_matmul` tuần tự và
 /// đường cặp (giữ một lần cho cả hai lát) của [`dispatch_matmul_checked`],
-/// `mll_matmul_backward` (g6 gọi cblas qua đường internal của g1) và
+/// `mll_matmul_backward` (kernel backward gọi cblas qua đường internal của ref) và
 /// `mll_dense_attention_avx2` (gọi `mll_matmul`); pha 2 của init cũng giữ chốt
-/// suốt phần ấm. Chỉ `g1/matmul.o` import cblas, nên đó là mọi đường tới
+/// suốt phần ấm. Chỉ `ref/matmul.o` import cblas, nên đó là mọi đường tới
 /// OpenBLAS từ dispatch. Nhờ vậy tiến trình không bao giờ có quá hai lời gọi
 /// OpenBLAS đồng thời (luồng giữ chốt và `mll-blas-1`), kể cả khi nhiều luồng
 /// gọi dispatch như trong test, nên OpenBLAS không ánh xạ vùng đệm 128 MiB thứ
@@ -340,7 +340,7 @@ pub(crate) fn lock_openblas_gate() -> MutexGuard<'static, ()> {
 /// 2^22 giữ tính chất "chia không bao giờ chậm hơn" với biên an toàn.
 const BLAS_PAR_MIN_WORK: i64 = 1 << 22;
 /// Bội bắt buộc của điểm chia hàng: chia ở bội 12 trùng bit với lời gọi
-/// nguyên khối (`g1/matmul.h`, mục mll_matmul_rows).
+/// nguyên khối (`ref/matmul.h`, mục mll_matmul_rows).
 const BLAS_PAR_ROW_ALIGN: i64 = 12;
 /// m tối thiểu để chia: hai lát, mỗi lát ít nhất 12 hàng.
 const BLAS_PAR_MIN_M: i64 = 2 * BLAS_PAR_ROW_ALIGN;
@@ -424,7 +424,7 @@ pub fn blas_pair_backward_shape_ok(m: i64, k: i64, n: i64) -> bool {
 }
 
 /// Ca backward matmul chạy cặp được: `Some((a_t, b_t))` (bản chuyển vị
-/// của a, b dựng đúng như bước 9 của `g6/matmul_backward.c`: chép descriptor,
+/// của a, b dựng đúng như bước 9 của `backward/matmul_backward.c`: chép descriptor,
 /// đổi shape/stride của hai chiều) khi pha 2 đã `Enabled`, ws cần = 0, năm
 /// tensor đều 2 chiều cùng dtype f32 hoặc f64, shape khớp `a [m,k]`, `b [k,n]`,
 /// `grad_out [m,n]`, `grad_a [m,k]`, `grad_b [k,n]` và
@@ -523,9 +523,9 @@ pub(crate) fn check_float_scalar(value: f64, dtype_code: i32) -> Result<(), Disp
 }
 
 /// Cổng NaN/±inf cho tham số vô hướng có miền ngữ nghĩa cấm không-hữu-hạn:
-/// `eps` của norm (csrc/g2/norm.h: "NaN, âm, +inf -> MLL_E_ARG") và
+/// `eps` của norm (csrc/ref/norm.h: "NaN, âm, +inf -> MLL_E_ARG") và
 /// `lr`, `beta1`, `beta2`, `weight_decay`, `eps` của adamw_step
-/// (csrc/g5/adamw.h: cùng miền "NaN, âm, +inf -> MLL_E_ARG", beta < 1).
+/// (csrc/ref/adamw.h: cùng miền "NaN, âm, +inf -> MLL_E_ARG", beta < 1).
 ///
 /// KHÔNG áp cho `alpha` của scale/axpy, `scale` của dense/paged attention,
 /// hay `value` của masked_fill: header từng op cho phép ±inf/NaN
@@ -703,7 +703,7 @@ where
 /// cặp được, thì gọi lại `mll_matmul` nguyên khối tuần tự và trả mã của lời gọi
 /// đó, nên kết quả cuối luôn đúng ngữ nghĩa lời gọi nguyên khối. Cả hai đường
 /// giữ chốt OpenBLAS suốt lời gọi. Kết quả đường cặp trùng bit với `mll_matmul`
-/// nguyên khối (điểm chia bội 12, `g1/matmul.h`).
+/// nguyên khối (điểm chia bội 12, `ref/matmul.h`).
 /// # Safety
 /// - Mọi descriptor và `ws` phải trỏ bộ nhớ hợp lệ suốt lời gọi; khoảng byte `[lo, hi)`
 ///   của mỗi tensor phải nằm trong buffer thật, hợp lệ theo shape/stride/dtype và căn
@@ -1875,7 +1875,7 @@ fn binary_parallel_numel(
 /// trước khi chia việc như trên.
 ///
 /// Kernel binary không dùng OpenBLAS (chỉ matmul qua cblas; xem
-/// `csrc/g1/binary.h` — không include cblas, workspace luôn 0), nên
+/// `csrc/ref/binary.h` — không include cblas, workspace luôn 0), nên
 /// việc chạy trên worker của pool không vi phạm ràng buộc của
 /// `crate::thread_pool` (worker không bao giờ chạm OpenBLAS hay
 /// `crate::blas_init`); hàm này cũng không gọi cổng BLAS.
@@ -2368,7 +2368,7 @@ pub unsafe fn dispatch_embedding_checked(
 ///
 /// Cổng scalar: chỉ chặn độ lớn hữu hạn > f32::MAX cho dtype tính float
 /// (`check_float_scalar`, như scale/axpy). `value` NaN/±inf HỢP LỆ với
-/// dtype float theo g2/masked_fill.h ("NaN, ±inf hợp lệ"); với dtype
+/// dtype float theo ref/masked_fill.h ("NaN, ±inf hợp lệ"); với dtype
 /// nguyên/bool, miền `value` chặt hơn do kernel tự kiểm `MLL_E_ARG`
 /// (header bước 4) — dispatcher không suy diễn thêm ở đây để tránh cấm
 /// nhầm giá trị mà header cho phép cho từng dtype. KHÔNG áp cổng finite.
@@ -2422,7 +2422,7 @@ pub unsafe fn dispatch_masked_fill_checked(
 /// RMSNorm với `eps` vô hướng (lane norm), chọn đường ref/fast qua `path`.
 ///
 /// Cổng scalar: `check_finite_scalar` chặn NaN/+inf/-inf TRƯỚC kernel
-/// (header g2/norm.h: eps NaN, âm, +inf -> MLL_E_ARG; kernel vẫn tự kiểm
+/// (header ref/norm.h: eps NaN, âm, +inf -> MLL_E_ARG; kernel vẫn tự kiểm
 /// dấu khi finite). Đồng thời `check_float_scalar` chặn |eps| hữu hạn >
 /// f32::MAX cho dtype tính float, khớp kiểm trong kernel.
 /// # Safety
@@ -2747,7 +2747,7 @@ pub unsafe fn dispatch_argmax_checked(
     map_status(status)
 }
 
-/// Sample một chỉ số theo logits (lane g5/sample), chỉ qua kernel ref
+/// Sample một chỉ số theo logits (lane ref/sample), chỉ qua kernel ref
 /// duy nhất `mll_sample`.
 ///
 /// Sample chưa có lane fast AVX2 nên wrapper này không nhận `KernelPath`:
@@ -2788,7 +2788,7 @@ pub unsafe fn dispatch_sample_checked(
     map_status(status)
 }
 
-/// Copy tường minh của user op (`out = copy(src)`, lane g4/copy), chỉ
+/// Copy tường minh của user op (`out = copy(src)`, lane ref/copy), chỉ
 /// qua kernel ref duy nhất `mll_copy`.
 ///
 /// Copy chưa có lane fast AVX2 (ref đã memcpy hàng liên tục)
@@ -2797,7 +2797,7 @@ pub unsafe fn dispatch_sample_checked(
 /// theo dtype thật (planner chỉ biết elem-size, không phân biệt bool/i8 cùng
 /// elem 1): shape/dtype phải khớp nhau, bool nguồn khác 0 chuẩn hoá thành 1
 /// khi ghi, khoảng byte out∩src bị cấm tuyệt đối kể cả cùng descriptor
-/// (`g4/copy.h`); workspace luôn 0 theo hợp đồng kernel.
+/// (`ref/copy.h`); workspace luôn 0 theo hợp đồng kernel.
 /// # Safety
 /// - Mọi descriptor và `ws` phải trỏ bộ nhớ hợp lệ suốt lời gọi; khoảng byte `[lo, hi)`
 ///   của mỗi tensor phải nằm trong buffer thật, hợp lệ theo shape/stride/dtype và căn
@@ -2829,7 +2829,7 @@ pub unsafe fn dispatch_copy_checked(
 /// TopK chiều cuối (lane select), chọn đường ref/fast qua `path`.
 ///
 /// `values`/`indices` là hai output của cùng kernel (DPS), `k` là tham số
-/// nguyên — miền k do kernel kiểm `MLL_E_INDEX` (header g5/select.h bước 5).
+/// nguyên — miền k do kernel kiểm `MLL_E_INDEX` (header ref/select.h bước 5).
 /// # Safety
 /// - Mọi descriptor và `ws` phải trỏ bộ nhớ hợp lệ suốt lời gọi; khoảng byte `[lo, hi)`
 ///   của mỗi tensor phải nằm trong buffer thật, hợp lệ theo shape/stride/dtype và căn
@@ -2878,7 +2878,7 @@ pub unsafe fn dispatch_topk_checked(
 
 /// Một bước AdamW tại chỗ (lane adamw), chọn đường ref/fast qua `path`.
 ///
-/// Cổng vô hướng (header g5/adamw.h): `lr`, `beta1`, `beta2`,
+/// Cổng vô hướng (header ref/adamw.h): `lr`, `beta1`, `beta2`,
 /// `weight_decay`, `eps` — NaN/±inf bị kernel từ chối `MLL_E_ARG`, nên
 /// dispatcher chặn trước bằng `check_finite_scalar`. Thêm `check_float_scalar`
 /// cho eps/weight_decay (header chặn > FLT_MAX với kiểu tính float như norm)
@@ -2995,7 +2995,7 @@ pub unsafe fn dispatch_adamw_step_checked(
 }
 
 /// Unscale grad tại chỗ và bật cờ `found_inf` (lane amp_unscale), chọn đường
-/// ref/fast qua `path`. Ngữ nghĩa ở `csrc/g5/amp_unscale.h`: kernel chỉ ghi 1.0 vào
+/// ref/fast qua `path`. Ngữ nghĩa ở `csrc/ref/amp_unscale.h`: kernel chỉ ghi 1.0 vào
 /// `found_inf` khi gặp inf/NaN trong `grad`, không bao giờ ghi 0; caller đặt cờ về 0
 /// trước loạt unscale của một bước rồi gọi lần lượt cho từng grad với cùng cờ.
 ///
@@ -3052,9 +3052,9 @@ pub unsafe fn dispatch_amp_unscale_check_checked(
     map_status(status)
 }
 
-/// Backward của `add` (lane g6/binary_bwd), chỉ qua kernel ref duy nhất
-/// `mll_add_backward`. Nhóm 6 chưa có lane fast AVX2 (không có symbol
-/// `*_backward_avx2` trong FFI, không có file `csrc/g6/*avx2*`) nên wrapper
+/// Backward của `add` (lane backward/binary_bwd), chỉ qua kernel ref duy nhất
+/// `mll_add_backward`. Không có bản AVX2 (trong các kernel backward chỉ
+/// `mll_dense_attention_backward_avx2` ở `csrc/fast` có) nên wrapper
 /// này không nhận `KernelPath`, như `dispatch_sample_checked` /
 /// `dispatch_copy_checked`; mọi plan đều chạy ref.
 /// # Safety
@@ -3090,7 +3090,7 @@ pub unsafe fn dispatch_add_backward_checked(
     map_status(status)
 }
 
-/// Backward của `sub` (lane g6/binary_bwd), chỉ qua kernel ref duy nhất
+/// Backward của `sub` (lane backward/binary_bwd), chỉ qua kernel ref duy nhất
 /// `mll_sub_backward`; không lane AVX2 nên không nhận `KernelPath` (xem
 /// [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3118,7 +3118,7 @@ pub unsafe fn dispatch_sub_backward_checked(
     map_status(status)
 }
 
-/// Backward của `mul` (lane g6/binary_bwd), chỉ qua kernel ref duy nhất
+/// Backward của `mul` (lane backward/binary_bwd), chỉ qua kernel ref duy nhất
 /// `mll_mul_backward`; không lane AVX2 nên không nhận `KernelPath` (xem
 /// [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3146,7 +3146,7 @@ pub unsafe fn dispatch_mul_backward_checked(
     map_status(status)
 }
 
-/// Backward của `div` (lane g6/binary_bwd), chỉ qua kernel ref duy nhất
+/// Backward của `div` (lane backward/binary_bwd), chỉ qua kernel ref duy nhất
 /// `mll_div_backward`; không lane AVX2 nên không nhận `KernelPath` (xem
 /// [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3174,7 +3174,7 @@ pub unsafe fn dispatch_div_backward_checked(
     map_status(status)
 }
 
-/// Backward của `maximum` (lane g6/binary_bwd), chỉ qua kernel ref duy nhất
+/// Backward của `maximum` (lane backward/binary_bwd), chỉ qua kernel ref duy nhất
 /// `mll_maximum_backward`; không lane AVX2 nên không nhận `KernelPath` (xem
 /// [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3202,7 +3202,7 @@ pub unsafe fn dispatch_maximum_backward_checked(
     map_status(status)
 }
 
-/// Backward của `minimum` (lane g6/binary_bwd), chỉ qua kernel ref duy nhất
+/// Backward của `minimum` (lane backward/binary_bwd), chỉ qua kernel ref duy nhất
 /// `mll_minimum_backward`; không lane AVX2 nên không nhận `KernelPath` (xem
 /// [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3230,7 +3230,7 @@ pub unsafe fn dispatch_minimum_backward_checked(
     map_status(status)
 }
 
-/// Backward của cross-entropy mean (lane g6/cross_entropy_backward), chỉ
+/// Backward của cross-entropy mean (lane backward/cross_entropy_backward), chỉ
 /// qua kernel ref duy nhất `mll_cross_entropy_backward`; không lane AVX2
 /// nên không nhận `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3260,12 +3260,12 @@ pub unsafe fn dispatch_cross_entropy_backward_checked(
     map_status(status)
 }
 
-/// Backward của dense attention (lane g6/dense_attention_bwd) qua kernel
+/// Backward của dense attention (lane backward/dense_attention_bwd) qua kernel
 /// ref `mll_dense_attention_backward`; giữ chữ ký cũ (không nhận
 /// `KernelPath`) cho caller sẵn có, chọn lane xem
 /// [`dispatch_dense_attention_backward_lane_checked`].
 /// Cổng `scale` y hệt forward `dispatch_dense_attention_checked`:
-/// `check_float_scalar` theo dtype của `grad_q` (header g6: với f32-kind,
+/// `check_float_scalar` theo dtype của `grad_q` (header backward: với f32-kind,
 /// scale hữu hạn có |scale| > FLT_MAX -> `MLL_E_ARG`; NaN/±inf hợp lệ nên
 /// KHÔNG cổng finite). Hàm `_workspace` của kernel này không nhận
 /// `scale`/`is_causal` (header) — chỉ các descriptor tensor.
@@ -3397,7 +3397,7 @@ pub unsafe fn dispatch_dense_attention_backward_lane_checked(
     map_status(status)
 }
 
-/// Backward của embedding (lane g6/embedding_bwd), chỉ qua kernel ref
+/// Backward của embedding (lane backward/embedding_bwd), chỉ qua kernel ref
 /// duy nhất `mll_embedding_backward`; không lane AVX2 nên không nhận
 /// `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3426,7 +3426,7 @@ pub unsafe fn dispatch_embedding_backward_checked(
     map_status(status)
 }
 
-/// Backward của gelu exact (lane g6/gelu_bwd), chỉ qua kernel ref duy
+/// Backward của gelu exact (lane backward/gelu_bwd), chỉ qua kernel ref duy
 /// nhất `mll_gelu_backward`; không lane AVX2 nên không nhận
 /// `KernelPath` (xem [`dispatch_add_backward_checked`]). Header: không
 /// có tham số vô hướng.
@@ -3451,11 +3451,11 @@ pub unsafe fn dispatch_gelu_backward_checked(
     map_status(status)
 }
 
-/// Backward của layernorm (lane g6/layernorm_bwd), chỉ qua kernel ref
+/// Backward của layernorm (lane backward/layernorm_bwd), chỉ qua kernel ref
 /// duy nhất `mll_layernorm_backward`; không lane AVX2 nên không nhận
 /// `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// Cổng `eps` y hệt forward `dispatch_layernorm_checked`: finite +
-/// độ lớn theo dtype của `grad_x` (header g6: NaN/âm/+inf và, với
+/// độ lớn theo dtype của `grad_x` (header backward: NaN/âm/+inf và, với
 /// f32-kind, eps > FLT_MAX -> `MLL_E_ARG`; dấu âm kernel tự kiểm ở
 /// bước sau cổng finite như forward, dispatcher không lặp lại).
 /// # Safety
@@ -3514,7 +3514,7 @@ pub unsafe fn dispatch_layernorm_backward_checked(
     map_status(status)
 }
 
-/// Backward của masked_fill theo x (lane g6/masked_fill_bwd), chỉ qua
+/// Backward của masked_fill theo x (lane backward/masked_fill_bwd), chỉ qua
 /// kernel ref duy nhất `mll_masked_fill_backward`; không lane AVX2 nên
 /// không nhận `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3541,7 +3541,7 @@ pub unsafe fn dispatch_masked_fill_backward_checked(
     map_status(status)
 }
 
-/// Backward của matmul 2D (lane g6/matmul_backward), chỉ qua kernel ref
+/// Backward của matmul 2D (lane backward/matmul_backward), chỉ qua kernel ref
 /// duy nhất `mll_matmul_backward`; không lane AVX2 nên không nhận
 /// `KernelPath` (xem [`dispatch_add_backward_checked`]). Kernel tự nó
 /// ghép hai lời gọi `mll_matmul` con; cổng BLAS của session thuộc
@@ -3581,7 +3581,7 @@ pub unsafe fn dispatch_matmul_backward_checked(
     let split = matmul_backward_pair_split(grad_a, grad_b, grad_out, a, b, needed);
     let status = {
         use crate::ffi::MLL_OK;
-        // g6 gọi cblas qua đường internal của g1: giữ chốt OpenBLAS suốt lời gọi,
+        // kernel backward gọi cblas qua đường internal của ref: giữ chốt OpenBLAS suốt lời gọi,
         // kể cả suốt đường cặp.
         let _gate = lock_openblas_gate();
         let pair = split.and_then(|(a_t, b_t)| {
@@ -3611,7 +3611,7 @@ pub unsafe fn dispatch_matmul_backward_checked(
     map_status(status)
 }
 
-/// Backward của reduce `sum` toàn bộ về scalar (lane g6/reduce_bwd),
+/// Backward của reduce `sum` toàn bộ về scalar (lane backward/reduce_bwd),
 /// chỉ qua kernel ref duy nhất `mll_sum_backward`; không lane AVX2
 /// nên không nhận `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3635,7 +3635,7 @@ pub unsafe fn dispatch_sum_backward_checked(
     map_status(status)
 }
 
-/// Backward của reduce `mean` toàn bộ về scalar (lane g6/reduce_bwd),
+/// Backward của reduce `mean` toàn bộ về scalar (lane backward/reduce_bwd),
 /// chỉ qua kernel ref duy nhất `mll_mean_backward`; không lane AVX2
 /// nên không nhận `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3660,7 +3660,7 @@ pub unsafe fn dispatch_mean_backward_checked(
 }
 
 /// Backward của reduce `max` (amax) toàn bộ về scalar (lane
-/// g6/reduce_bwd), chỉ qua kernel ref duy nhất `mll_max_backward`;
+/// backward/reduce_bwd), chỉ qua kernel ref duy nhất `mll_max_backward`;
 /// không lane AVX2 nên không nhận `KernelPath` (xem
 /// [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3684,11 +3684,11 @@ pub unsafe fn dispatch_max_backward_checked(
     map_status(status)
 }
 
-/// Backward của rmsnorm (lane g6/rmsnorm_bwd), chỉ qua kernel ref duy
+/// Backward của rmsnorm (lane backward/rmsnorm_bwd), chỉ qua kernel ref duy
 /// nhất `mll_rmsnorm_backward`; không lane AVX2 nên không nhận
 /// `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// Cổng `eps` y hệt forward `dispatch_rmsnorm_checked`: finite + độ
-/// lớn theo dtype của `grad_x` (header g6: NaN/âm/+inf và, với
+/// lớn theo dtype của `grad_x` (header backward: NaN/âm/+inf và, với
 /// f32-kind, eps > FLT_MAX -> `MLL_E_ARG`; dấu âm kernel tự kiểm sau
 /// cổng finite như forward).
 /// # Safety
@@ -3731,7 +3731,7 @@ pub unsafe fn dispatch_rmsnorm_backward_checked(
     map_status(status)
 }
 
-/// Backward của rope half-split theo x (lane g6/rope_bwd), chỉ qua
+/// Backward của rope half-split theo x (lane backward/rope_bwd), chỉ qua
 /// kernel ref duy nhất `mll_rope_backward`; không lane AVX2 nên không
 /// nhận `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3759,7 +3759,7 @@ pub unsafe fn dispatch_rope_backward_checked(
     map_status(status)
 }
 
-/// Backward của silu (lane g6/silu_bwd), chỉ qua kernel ref duy nhất
+/// Backward của silu (lane backward/silu_bwd), chỉ qua kernel ref duy nhất
 /// `mll_silu_backward`; không lane AVX2 nên không nhận `KernelPath`
 /// (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3783,7 +3783,7 @@ pub unsafe fn dispatch_silu_backward_checked(
     map_status(status)
 }
 
-/// Backward của relu (lane g6/silu_bwd), chỉ qua kernel ref duy nhất
+/// Backward của relu (lane backward/silu_bwd), chỉ qua kernel ref duy nhất
 /// `mll_relu_backward`; không lane AVX2 nên không nhận `KernelPath`
 /// (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3807,7 +3807,7 @@ pub unsafe fn dispatch_relu_backward_checked(
     map_status(status)
 }
 
-/// Backward của softmax chiều cuối (lane g6/softmax_bwd), chỉ qua
+/// Backward của softmax chiều cuối (lane backward/softmax_bwd), chỉ qua
 /// kernel ref duy nhất `mll_softmax_backward`; không lane AVX2 nên
 /// không nhận `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -3831,7 +3831,7 @@ pub unsafe fn dispatch_softmax_backward_checked(
     map_status(status)
 }
 
-/// Backward của view/transpose/expand (lane g6/view_bwd), chỉ qua
+/// Backward của view/transpose/expand (lane backward/view_bwd), chỉ qua
 /// kernel ref duy nhất `mll_view_backward`; không lane AVX2 nên không
 /// nhận `KernelPath` (xem [`dispatch_add_backward_checked`]).
 /// # Safety
@@ -5737,11 +5737,11 @@ pub unsafe fn backward_chain_workspace(
 ///   [`dispatch_layernorm_backward_checked`] với `eps =
 ///   f64::from_bits(eps_bits)`; weight, bias và grad của chúng chuyển về
 ///   1-D `[D]` tại điểm gọi.
-/// - `SoftmaxLast`, `Silu`, `Gelu`, `Relu`, `Reduce` → wrapper g6 một đầu ra
+/// - `SoftmaxLast`, `Silu`, `Gelu`, `Relu`, `Reduce` → wrapper backward một đầu ra
 ///   (`sum`/`mean`/`max` theo `kind`).
 /// - `Embedding` → [`dispatch_embedding_backward_checked`]; `grad_out`
 ///   phẳng `[r, c·D]` chuyển về `idx.shape + [D]`.
-/// - `MaskedFill`, `Rope` → wrapper g6 với `mask`, `cos`/`sin` là toán
+/// - `MaskedFill`, `Rope` → wrapper backward với `mask`, `cos`/`sin` là toán
 ///   hạng phụ.
 /// - `DenseAttn` → [`dispatch_dense_attention_backward_lane_checked`] theo
 ///   `plan.kernel_path` (lane nhanh AVX2 cho f32; không lane nào gọi
@@ -5796,7 +5796,7 @@ pub unsafe fn backward_chain_workspace(
 /// [`DispatchError::DescriptorInsideArena`], không ICE.
 ///
 /// Cổng BLAS ([`require_blas_ready`]) chỉ chạy khi chuỗi có bước `Matmul2D`
-/// (chỉ `mll_matmul_backward` gọi cblas; header g6 của các kernel còn lại,
+/// (chỉ `mll_matmul_backward` gọi cblas; header backward của các kernel còn lại,
 /// kể cả `dense_attention_bwd`, chỉ dùng libm), sau tiền kiểm và trước khi
 /// ghi arena grad.
 ///
@@ -7656,8 +7656,8 @@ unsafe fn run_argmax_segment(
     // binding của từng tensor đúng thứ tự (&out, &x) của wrapper
     // checked; binding của đích argmax là scalar i64 0-D
     // (shape/stride rỗng) đi thẳng qua tensor_desc như đích reduce.
-    // Đích `sample` với top_k = 1 bind [1] hay [1, 1]: kernel đòi scalar nên
-    // descriptor được đưa về 0-D (cùng một phần tử).
+    // Đích `sample` với top_k = 1, hay đích argmax trên tên đã có, bind [1] hay
+    // [1, 1]: kernel đòi scalar nên descriptor được đưa về 0-D (cùng một phần tử).
     while let Some(argmax) = queue.take_at(op_index) {
         let x = (ctx.tensor_desc)(&argmax.x)?;
         let mut out = (ctx.tensor_desc)(&argmax.out)?;
@@ -7744,21 +7744,25 @@ unsafe fn run_sample_segment(
     // quả sample đã hoàn thành. Không có copy chèn: hook snapshot
     // chạy đúng một lần sau mỗi sample. Descriptor logits lấy thẳng
     // từ binding; descriptor out được CHUYỂN cục bộ tại điểm gọi
-    // này từ binding toàn cục 2-D [R, 1] stride [1, 1] thành 1-D
-    // [R] stride [1] cho kernel (tiền lệ chuyển descriptor cục bộ
-    // của embedding ở trên) — binding toàn cục không bị ghi đè.
+    // này từ binding toàn cục 2-D [R, 1] stride [1, 1], 1-D [R] stride
+    // [1] hay scalar 0-D (R = 1) thành 1-D [R] stride [1] cho kernel
+    // (tiền lệ chuyển descriptor cục bộ của embedding ở trên) —
+    // binding toàn cục không bị ghi đè.
     while let Some(sample) = queue.take_at(op_index) {
         let logits_desc = (ctx.tensor_desc)(&sample.logits)?;
         let mut out = (ctx.tensor_desc)(&sample.out)?;
-        if out.ndim != 2 || out.shape[1] != 1 || out.stride != [1, 1, 0, 0, 0, 0, 0, 0] {
-            return Err(DispatchError::DescriptorInsideArena {
-                detail: format!(
-                    "sample {}: out binding must be contiguous [R, 1] stride [1, 1] for 2-D-to-1-D conversion (out ndim {}, shape[1] {}, stride {:?})",
-                    sample.call_id, out.ndim, out.shape[1], out.stride
-                ),
-            });
-        }
-        let rows = out.shape[0];
+        let rows = match (out.ndim, out.shape[1], out.stride) {
+            (0, ..) => 1,
+            (1, _, [1, ..]) | (2, 1, [1, 1, ..]) => out.shape[0],
+            _ => {
+                return Err(DispatchError::DescriptorInsideArena {
+                    detail: format!(
+                        "sample {}: out binding must be a scalar or contiguous [R] stride [1] or [R, 1] stride [1, 1] for conversion to 1-D (out ndim {}, shape[1] {}, stride {:?})",
+                        sample.call_id, out.ndim, out.shape[1], out.stride
+                    ),
+                });
+            }
+        };
         out.ndim = 1;
         out.shape = [rows, 0, 0, 0, 0, 0, 0, 0];
         out.stride = [1, 0, 0, 0, 0, 0, 0, 0];

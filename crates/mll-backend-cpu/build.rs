@@ -1,5 +1,5 @@
 //! Compiles every `*.c` under `csrc/` into the static library `libmll_cpu_kernels.a`,
-//! and links OpenBLAS for the `cblas_sgemm`/`cblas_dgemm` calls in `csrc/g1/matmul.c`.
+//! and links OpenBLAS for the `cblas_sgemm`/`cblas_dgemm` calls in `csrc/ref/matmul.c`.
 //!
 //! Flags come from `csrc/cflags.txt` (shared with the kernel test harness).
 //! Sources under `csrc/fast/` use `csrc/cflags-fast.txt` instead; that
@@ -190,7 +190,7 @@ fn find_openblas_dir() -> PathBuf {
     dir_from_ldconfig(OPENBLAS_SONAME).unwrap_or_else(|tried| {
         panic!(
             "mll build.rs: cannot locate {OPENBLAS_SONAME} (cblas_sgemm/cblas_dgemm for \
-             csrc/g1/matmul.c):\n{tried}\nInstall OpenBLAS, or set MLL_OPENBLAS_DIR to the \
+             csrc/ref/matmul.c):\n{tried}\nInstall OpenBLAS, or set MLL_OPENBLAS_DIR to the \
              absolute directory that contains {OPENBLAS_SONAME}."
         )
     })

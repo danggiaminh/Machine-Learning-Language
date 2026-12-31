@@ -37,6 +37,24 @@ pub(crate) fn base(name: &str) -> Cow<'_, str> {
     strip(name, MARK)
 }
 
+/// Phiên bản liền trước của `name` (tên gốc khi là phiên bản 1, chính nó khi
+/// chưa có phiên bản): số phiên bản của một tên tăng từng một.
+pub(crate) fn previous(name: &str) -> Cow<'_, str> {
+    match version(name) {
+        0 => Cow::Borrowed(name),
+        1 => base(name),
+        n => Cow::Owned(format!("{}{MARK}{}", base(name), n - 1)),
+    }
+}
+
+/// Số phiên bản của tên nội bộ; 0 khi chưa có.
+fn version(name: &str) -> u64 {
+    name.split_once(MARK)
+        .map(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits?.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Tên nội bộ có số phiên bản (không nạp từ checkpoint).
 pub(crate) fn is_versioned(name: &str) -> bool {
     name.contains(MARK)
@@ -71,14 +89,8 @@ pub(crate) fn latest_of(names: &[String]) -> Vec<String> {
 
 /// `name` là phiên bản mới nhất của biến đó trong `names`.
 pub(crate) fn is_latest<'a>(name: &str, mut names: impl Iterator<Item = &'a String>) -> bool {
-    let number = |name: &str| -> u64 {
-        name.split_once(MARK)
-            .map(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|digits| digits?.parse().ok())
-            .unwrap_or(0)
-    };
-    let (variable, version) = (base(name), number(name));
-    !names.any(|other| number(other) > version && base(other) == variable)
+    let (variable, number) = (base(name), version(name));
+    !names.any(|other| version(other) > number && base(other) == variable)
 }
 
 /// Trạng thái phiên bản của cả chương trình. Tên của các khối đã tách ở

@@ -14,7 +14,7 @@
 //! Ca rlimit P4, P5, P6 chạy trong tiến trình con: cha chạy lại chính binary với `--case <tên>`, kiểm
 //! con thoát mã 0, không chết vì signal, in `CHILD_OK`; timeout 30 s. Cha không in dòng của con.
 //!
-//! Ca 5b (kernel g3 không thấy alias vật lý): CHƯA THỰC HIỆN. Crate chưa có liên kết FFI tới kernel g3,
+//! Ca 5b (kernel paged không thấy alias vật lý): CHƯA THỰC HIỆN. Crate chưa có liên kết FFI tới kernel paged,
 //! và test này không gọi kernel C. Ca không tính pass/fail; dòng `CHUA_THUC_HIEN 5b` được in.
 //!
 //! Dung sai: không có dung sai số; mọi giá trị là đúng từng bit (bội trang, errno, mã, số byte).
@@ -1852,7 +1852,7 @@ fn main() {
         }
     }
     println!(
-        "CHUA_THUC_HIEN 5b: chưa có liên kết FFI tới kernel g3 trong crate; yêu cầu test không gọi kernel C"
+        "CHUA_THUC_HIEN 5b: chưa có liên kết FFI tới kernel paged trong crate; yêu cầu test không gọi kernel C"
     );
     println!("SUMMARY pass={} fail={}", n_pass, n_fail);
     if n_fail > 0 {

@@ -49,7 +49,7 @@
 //! `param <tên>: [...]` sau cập nhật. Không có optimizer thì báo cáo như trước.
 //!
 //! Hạng ngữ nghĩa: embedding với idx 2-D `[r, c]` cho `[r, c, D]` nhưng
-//! driver lưu `[r, c·D]`; embedding với idx vô hướng (đích `argmax`) cho `[D]`
+//! driver lưu `[r, c·D]`; embedding với idx vô hướng (đích `argmax` tên mới) cho `[D]`
 //! nhưng driver lưu `[1, D]` (checkpoint vẫn ghi `[D]`); `sample` cho vector
 //! `[n]` nhưng top_k khác 1 lưu `[n, 1]` (top_k = 1 lưu đúng shape, xem dưới).
 //! Vòng hạ theo dõi hạng này ([`SemRank`], [`track_semantic_ranks`]) và từ chối
@@ -127,7 +127,8 @@
 //!
 //! `sample(logits, T, 1, SEED)` (top_k = 1) là greedy ở mọi nơi: prepare chạy
 //! argmax trên logits một hàng thay cho kernel sample, đích `logits.shape[:-1]`
-//! (`[1]`; vô hướng khi logits là vector), `T` vẫn phải hợp lệ như với sample,
+//! (`[1]`; vô hướng khi logits là vector; tên đã có một phần tử i64 giữ hạng
+//! của nó, với mọi top_k), `T` vẫn phải hợp lệ như với sample,
 //! dòng báo cáo giữ lời gọi nguồn; logits nhiều hàng với top_k = 1 là N-0043.
 //!
 //! Ép kiểu hạ được `tên = cast(x, dtype)` với đúng hai đối số,
@@ -784,7 +785,7 @@ enum LoweredCall {
         heads: u64,
     },
     /// Argmax toàn tensor xuống scalar i64: `dest = argmax(x)` với
-    /// x 2-D f32 đã khai báo; dest scalar i64 (ndim 0) nên
+    /// x 2-D f32 đã khai báo; dest một phần tử i64 nên
     /// out_rows/out_cols == 1 như reduce. lhs() = x và operand_names()
     /// chỉ có x nên dest là dest-only, không bị vòng fill mẫu ghi đè.
     Argmax {
@@ -792,6 +793,10 @@ enum LoweredCall {
         x: String,
         rows: u64,
         cols: u64,
+        /// Hạng lưu và hạng ngữ nghĩa của đích: tên mới là vô hướng (0, không có),
+        /// tên đã có một phần tử i64 giữ hạng của nó.
+        dest_ndim: u8,
+        dest_rank: Option<SemRank>,
     },
     /// Dense attention: `dest = dense_attention(q, k, v, SCALE,
     /// CAUSAL)` với q f32 2-D đã khai báo [L, D], k/v f32 2-D [S, D]
@@ -827,7 +832,8 @@ enum LoweredCall {
         seed: u64,
         rows: u64,
         cols: u64,
-        /// Hạng của đích: `logits.shape[:-1]` khi top_k = 1, còn lại 2.
+        /// Hạng của đích: hạng của tên đã có; tên mới nhận hạng của
+        /// `logits.shape[:-1]` khi top_k = 1, còn lại 2.
         dest_ndim: u8,
     },
     /// Copy tường minh: `dest = copy(src)` với src f32 2-D đã
@@ -4016,8 +4022,7 @@ fn require_dest_shape_dtype(
     out_dtype: DType,
     out_ndim: u8,
 ) -> Result<(), DriverFailure> {
-    // Chỉ khác hạng (ví dụ `argmax` cho vô hướng, `sample` top_k = 1 cho `[1]`):
-    // `RxC` hai bên giống nhau nên in shape theo hạng.
+    // Chỉ khác hạng: `RxC` hai bên giống nhau nên in shape theo hạng.
     if (existing_rows, existing_cols, existing_dtype) == (out_rows, out_cols, out_dtype)
         && existing_ndim != out_ndim
     {
@@ -4083,7 +4088,8 @@ fn last_dim_operands(op: &str) -> Option<usize> {
 
 /// Cập nhật bảng hạng theo các lời gọi đã hạ, đúng thứ tự: `embedding` với
 /// idx hạng 2 sinh đích hạng 3; `sample` sinh vector trừ khi ghi vào field
-/// khai báo kiểu (giữ hạng khai báo) hay logits hạng 3; phép từng phần tử,
+/// khai báo kiểu (giữ hạng khai báo) hay logits hạng 3; `argmax` giữ hạng tên
+/// đích đang có; phép từng phần tử,
 /// cast, copy, scale/axpy, masked_fill và op theo chiều cuối chuyển hạng của
 /// toán hạng sang đích; mọi op khác trả đích về hạng khai báo.
 fn track_semantic_ranks(
@@ -4161,8 +4167,8 @@ fn track_semantic_ranks(
                     || matches!(rank(logits), Some(SemRank::Stacked { .. }));
                 (!keeps_declared).then_some(SemRank::Vector)
             }
+            LoweredCall::Argmax { dest_rank, .. } => *dest_rank,
             LoweredCall::Matmul { .. }
-            | LoweredCall::Argmax { .. }
             | LoweredCall::Reduce { .. }
             | LoweredCall::CrossEntropy { .. }
             | LoweredCall::PagedKvWrite { .. } => None,

@@ -3,7 +3,7 @@
 //! matmul backward, rmsnorm backward, softmax backward, silu backward,
 //! cross-entropy backward, binary backward.
 //!
-//! Lấy địa chỉ mọi symbol Nhóm 1–4 để linker bắt khai báo thiếu/sai tên.
+//! Lấy địa chỉ mọi symbol của kernel xuôi để linker bắt khai báo thiếu/sai tên.
 //! Gọi workspace thuần (`*_workspace` với descriptor rỗng hợp lệ) để bắt sai
 //! thứ tự tham số ở mức chạy, và một phép tính thật qua `mll_add`/`mll_matmul`/
 //! `mll_copy`/`mll_eq` để chứng minh chữ ký đúng hành vi.

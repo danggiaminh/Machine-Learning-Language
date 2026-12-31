@@ -567,29 +567,25 @@ impl TensorTable {
                 x,
                 rows,
                 cols,
+                dest_ndim,
                 ..
             } => {
                 self.touch(x, *rows, *cols, DType::F32, 2, step);
-                // Scalar i64 dest: 1x1 ndim 0 — TensorSpec = 1*1*8 bytes.
-                self.touch(dest, 1, 1, DType::I64, 0, step);
+                // Dest i64 một phần tử: TensorSpec = 1*1*8 bytes, hạng của tên.
+                self.touch(dest, 1, 1, DType::I64, *dest_ndim, step);
             }
             LoweredCall::Sample {
                 dest,
                 logits,
-                top_k,
                 rows,
                 cols,
                 dest_ndim,
                 ..
             } => {
                 self.touch(logits, *rows, *cols, DType::F32, 2, step);
-                // `top_k = 1` chạy argmax (xem `push_sample`) nhưng đích giữ
-                // shape của sample (`dest_ndim`, một phần tử).
-                if *top_k == 1 {
-                    self.touch(dest, 1, 1, DType::I64, *dest_ndim, step);
-                } else {
-                    self.touch(dest, *rows, 1, DType::I64, 2, step);
-                }
+                // `top_k = 1` chạy argmax (xem `push_sample`) trên một hàng, đích
+                // vẫn giữ shape của sample.
+                self.touch(dest, *rows, 1, DType::I64, *dest_ndim, step);
             }
             _ => unreachable!("op outside this group: {}", call.symbol()),
         }

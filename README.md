@@ -59,6 +59,8 @@ Khi tensor đầu vào chưa có giá trị, driver tự điền dữ liệu m�
 
 Đối số của hàm là tên tensor hoặc hằng số; biểu thức thì gán vào một tên ở dòng riêng trước. Đi ngược (`backward`) chưa qua được `topk`, `axpy` và attention dùng cache (báo `N-0042`); `argmax`, `sample`, `==`, `<` không có đạo hàm. `backward(l)` đòi `l` do một phép tính sinh ra; gọi trên đầu vào, tham số hay hằng thì báo `N-0042`.
 
+Tên chưa khai kiểu đang giữ một phần tử `i64` mà được gán lại bằng `argmax` hay `sample` thì giữ shape đang có: sau `y = argmax(x)`, `y = sample(x, ...)` vẫn là vô hướng; sau `y = sample(x, ...)`, `y = argmax(x)` vẫn là vector `[1]`.
+
 ## Huấn luyện
 
 Hồi quy tuyến tính `t = x @ w`, đáp số là `w = [2, -1]`. Tạo dữ liệu:
@@ -349,8 +351,6 @@ cargo test --workspace --features fault-injection --locked --no-fail-fast
 
 ## Giới hạn đã biết
 
-- `y = argmax(x)` rồi `y = sample(x, ..., 1, ...)` cùng tên `y` chưa khai kiểu báo `U-0203`. Dùng hai tên khác nhau.
-- Trong vòng sinh token, `sample` với `top_k` khác 1 ghi vào tensor khai `i64[]` hoặc `i64[1]` báo `U-0203`. Bỏ dòng khai kiểu.
 - Type checker nhận `!=`, `<=`, `>`, `>=`, mask của `masked_fill` không phải bool và `causal` không phải bool, nhưng `mll run` chưa chạy được (`N-0043`).
 - Tham số hằng sai (`temperature` ≤ 0, `top_k` âm, `topk` với k lớn hơn số cột) báo `N-0043: planner failed` thay vì một lỗi kiểu.
 - Trong `infer`, field có giá trị khởi tạo báo `U-0302`, câu báo không nói rõ nguyên nhân.
@@ -361,7 +361,7 @@ cargo test --workspace --features fault-injection --locked --no-fail-fast
 ## Cấu trúc
 
 - `crates/mll-core`: lexer, parser, type checker, planner, verifier, budget, autodiff, chẩn đoán, kế toán trang.
-- `crates/mll-backend-cpu`: kernel C trong `csrc/` (làn ref và làn fast AVX2), FFI, dispatcher, khởi tạo OpenBLAS, pool KV-cache, matmul Vulkan (`csrc/gpu/`, `src/gpu.rs`), sinh mã tùy chọn (`src/codegen/`).
+- `crates/mll-backend-cpu`: kernel C trong `csrc/` (`ref/`: làn chuẩn bit, `fast/`: làn AVX2, `backward/`: đạo hàm), FFI, dispatcher, khởi tạo OpenBLAS, pool KV-cache, matmul Vulkan (`csrc/gpu/`, `src/gpu.rs`), sinh mã tùy chọn (`src/codegen/`).
 - `crates/mll-cli`: driver `mll`.
 - `stdlib/`: khai báo mẫu cho bộ nhớ và optimizer.
 - `tools/`: script build và test.
