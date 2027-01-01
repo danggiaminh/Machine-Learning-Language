@@ -16,8 +16,8 @@
  * intrinsic AVX2 cho exp8 và các vec row bên dưới; phần thắng nằm ở
  * GEMM của OpenBLAS cộng các vòng vec này.
  * Thứ tự cộng khác ref (GEMM + rescale online) nên kết quả so theo dung
- * sai, không so bit. Hàng rơi về scalar W1 (xem dưới) bit-identical
- * với ref trên hàng đó.
+ * sai, không so bit. Hàng có NaN hay inf (điểm hoặc acc) gọi lại chính kernel ref cho
+ * riêng hàng đó (fa_ref_row) nên trùng bit với ref, kể cả bit của NaN.
  *
  * Khối: Lb = FA_BLOCK_Q hàng truy vấn x Sb = FA_BLOCK_K khóa mỗi lượt.
  * Ứng viên thay thế của R09 (Lb=32, Sb=128) chỉ là hai hằng đặt tên ngay
@@ -26,6 +26,7 @@
  */
 #include "ref/dense_attention.h"
 
+#include "fast/nan_scan.h"
 #include "ref/matmul.h"
 
 #include <float.h>
@@ -155,92 +156,169 @@ static void fa_store_f32(int32_t dtype, void *base, int64_t off, float y) {
 }
 
 /*
- * Thân W1 nguyên văn của ref (ref/dense_attention.c bản W01, hàm
- * da_row_f64/da_row_f32 ở đó): hàng truy vấn của một lát với Sseen khóa
- * đầu được nhìn. Dùng cho: (1) toàn bộ lát ở bf16/f16 đợt đầu; (2) hàng
- * có score NaN ở khóa được nhìn trong đường blocked — tính lại trọn hàng
- * bằng W1 và ghi đè toàn bộ hàng out (acc trong ws của hàng đó bị bỏ).
- * Thứ tự cộng giữ nguyên như ref nên bit-identical trên hàng đó. Không
- * bỏ qua PV khi z NaN; hàng Sseen = 0 ghi +0.
+ * ---- bf16, f16 liền khối theo D ----
+ * Cùng số hạng và thứ tự cộng với da_row_f32 của ref: mỗi khóa một bộ tích luỹ, cộng d tăng dần; bốn
+ * khóa tính xen kẽ bằng bốn làn của một thanh ghi. Đổi bf16/f16 sang f32 là chính xác. acc của V cộng
+ * theo từng cột d độc lập (nhân rồi cộng, không FMA). Ghi kết quả vẫn dùng fa_store_f32.
  */
-static void fa_w1_row_f64(const double *qa, const double *kb, const double *vb, double *ob,
-                          int64_t L, int64_t Sseen, int64_t D, int64_t sq0, int64_t sq1,
-                          int64_t sk0, int64_t sk1, int64_t sv0, int64_t sv1, int64_t so0,
-                          int64_t so1, double sc, int64_t i) {
-    double m;
-    double z = 0.0;
-    int64_t j;
-    int64_t d;
+#define FA_HALF_TILE 1024
 
-    (void)L;
-    if (Sseen == 0) {
-        for (d = 0; d < D; ++d) ob[i * so0 + d * so1] = 0.0;
-        return;
+static __m128 fa_half4(int32_t dtype, const uint16_t *p) {
+    __m128i h = _mm_loadl_epi64((const __m128i *)(const void *)p);
+
+    if (dtype == MLL_F16) {
+        return _mm_cvtph_ps(h);
     }
-    {
-        double t = 0.0;
-        double p = qa[i * sq0 + 0 * sq1] * kb[0 * sk0 + 0 * sk1];
-        t = t + p;
-        for (d = 1; d < D; ++d) {
-            double pp = qa[i * sq0 + d * sq1] * kb[0 * sk0 + d * sk1];
-            t = t + pp;
-        }
-        m = sc * t;
+    return _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(h), 16));
+}
+
+static __m256 fa_half8(int32_t dtype, const uint16_t *p) {
+    __m128i h = _mm_loadu_si128((const __m128i *)(const void *)p);
+
+    if (dtype == MLL_F16) {
+        return _mm256_cvtph_ps(h);
     }
-    for (j = 1; j < Sseen; ++j) {
-        double t = 0.0;
-        double s;
-        for (d = 0; d < D; ++d) {
-            double p = qa[i * sq0 + d * sq1] * kb[j * sk0 + d * sk1];
-            t = t + p;
-        }
-        s = sc * t;
-        if (s != s) {
-            m = s;
-            break;
-        }
-        if (s > m) m = s;
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+}
+
+/* Σ_d q[d] * k_l[d] cho bốn khóa k_l = k + l * sk0. */
+static void fa_half_dot4(int32_t dtype, const uint16_t *q, const uint16_t *k, int64_t sk0, int64_t D,
+                         float t[4]) {
+    __m128 acc = _mm_setzero_ps();
+    int64_t d = 0;
+
+    for (; d + 4 <= D; d += 4) {
+        const __m128 qv = fa_half4(dtype, q + d);
+        __m128 p0 = _mm_mul_ps(qv, fa_half4(dtype, k + d));
+        __m128 p1 = _mm_mul_ps(qv, fa_half4(dtype, k + sk0 + d));
+        __m128 p2 = _mm_mul_ps(qv, fa_half4(dtype, k + 2 * sk0 + d));
+        __m128 p3 = _mm_mul_ps(qv, fa_half4(dtype, k + 3 * sk0 + d));
+        /* Chuyển vị: p_j giữ tích ở cột d + j của cả bốn khóa. */
+        _MM_TRANSPOSE4_PS(p0, p1, p2, p3);
+        acc = _mm_add_ps(acc, p0);
+        acc = _mm_add_ps(acc, p1);
+        acc = _mm_add_ps(acc, p2);
+        acc = _mm_add_ps(acc, p3);
     }
-    for (d = 0; d < D; ++d) ob[i * so0 + d * so1] = 0.0;
-    for (j = 0; j < Sseen; ++j) {
-        double t = 0.0;
-        double s;
-        double u;
-        double e;
-        for (d = 0; d < D; ++d) {
-            double p = qa[i * sq0 + d * sq1] * kb[j * sk0 + d * sk1];
-            t = t + p;
+    _mm_storeu_ps(t, acc);
+    for (; d < D; ++d) {
+        const float qv = fa_load_f32(dtype, q, d);
+        int l;
+        for (l = 0; l < 4; ++l) {
+            const float p = qv * fa_load_f32(dtype, k, l * sk0 + d);
+            t[l] = t[l] + p;
         }
-        s = sc * t;
-        u = s - m;
-        e = exp(u);
-        z = z + e;
-        for (d = 0; d < D; ++d) {
-            double w = e * vb[j * sv0 + d * sv1];
-            double a = ob[i * so0 + d * so1];
-            double na = a + w;
-            ob[i * so0 + d * so1] = na;
-        }
-    }
-    for (d = 0; d < D; ++d) {
-        double a = ob[i * so0 + d * so1];
-        double y = a / z;
-        ob[i * so0 + d * so1] = y;
     }
 }
 
-static void fa_w1_row_f32(int32_t dtype, const void *qa, const void *kb, const void *vb,
-                          void *ob, int64_t L, int64_t Sseen, int64_t D, int64_t sq0,
-                          int64_t sq1, int64_t sk0, int64_t sk1, int64_t sv0, int64_t sv1,
-                          int64_t so0, int64_t so1, float sc, int64_t i) {
+static float fa_half_dot1(int32_t dtype, const uint16_t *q, const uint16_t *k, int64_t D) {
+    float t = 0.0f;
+    int64_t d;
+
+    for (d = 0; d < D; ++d) {
+        const float p = fa_load_f32(dtype, q, d) * fa_load_f32(dtype, k, d);
+        t = t + p;
+    }
+    return t;
+}
+
+/* Điểm đã nhân scale của tối đa bốn khóa, bắt đầu ở khóa j. */
+static void fa_half_scores(int32_t dtype, const uint16_t *q, const uint16_t *k, int64_t sk0,
+                           int64_t D, float sc, int64_t j, int64_t n, float s4[4]) {
+    int64_t l;
+
+    if (n == 4) {
+        float t[4];
+        fa_half_dot4(dtype, q, k + j * sk0, sk0, D, t);
+        for (l = 0; l < 4; ++l) s4[l] = sc * t[l];
+    } else {
+        for (l = 0; l < n; ++l) s4[l] = sc * fa_half_dot1(dtype, q, k + (j + l) * sk0, D);
+    }
+}
+
+/* Một hàng, Sseen >= 1; q trỏ đầu hàng, ob trỏ phần tử đầu của lát out. */
+static void fa_half_row_unit(int32_t dtype, const uint16_t *q, const uint16_t *k, const uint16_t *v,
+                             void *ob, int64_t Sseen, int64_t D, int64_t sk0, int64_t sv0,
+                             int64_t row, int64_t so1, float sc) {
+    float tile[FA_HALF_TILE];
+    float s4[4];
+    float m = 0.0f;
+    float z = 0.0f;
+    int64_t j;
+    int64_t l;
+    int64_t d0;
+    int stop = 0;
+
+    /* Max, dừng ở NaN đầu tiên từ j = 1. */
+    for (j = 0; j < Sseen && !stop; j += 4) {
+        const int64_t n = Sseen - j < 4 ? Sseen - j : 4;
+        fa_half_scores(dtype, q, k, sk0, D, sc, j, n, s4);
+        for (l = 0; l < n && !stop; ++l) {
+            const float s = s4[l];
+            if (j + l == 0) {
+                m = s;
+            } else if (s != s) {
+                m = s;
+                stop = 1;
+            } else if (s > m) {
+                m = s;
+            }
+        }
+    }
+    /* D quá một tile thì điểm được tính lại cho từng tile, cùng giá trị. */
+    for (d0 = 0; d0 < D; d0 += FA_HALF_TILE) {
+        const int64_t tn = D - d0 < FA_HALF_TILE ? D - d0 : FA_HALF_TILE;
+        int64_t t;
+
+        for (t = 0; t < tn; ++t) tile[t] = 0.0f;
+        for (j = 0; j < Sseen; j += 4) {
+            const int64_t n = Sseen - j < 4 ? Sseen - j : 4;
+            fa_half_scores(dtype, q, k, sk0, D, sc, j, n, s4);
+            for (l = 0; l < n; ++l) {
+                const float u = s4[l] - m;
+                const float e = expf(u);
+                const __m256 ve = _mm256_set1_ps(e);
+                const uint16_t *vj = v + (j + l) * sv0 + d0;
+
+                if (d0 == 0) z = z + e;
+                for (t = 0; t + 8 <= tn; t += 8) {
+                    const __m256 w = _mm256_mul_ps(ve, fa_half8(dtype, vj + t));
+                    _mm256_storeu_ps(tile + t, _mm256_add_ps(_mm256_loadu_ps(tile + t), w));
+                }
+                for (; t < tn; ++t) {
+                    const float w = e * fa_load_f32(dtype, vj, t);
+                    tile[t] = tile[t] + w;
+                }
+            }
+        }
+        for (t = 0; t < tn; ++t) {
+            const float y = tile[t] / z;
+            fa_store_f32(dtype, ob, row + (d0 + t) * so1, y);
+        }
+    }
+}
+
+/*
+ * Một hàng truy vấn của lát bf16/f16 với Sseen khóa đầu được nhìn: cùng công thức và thứ
+ * tự cộng với da_row_f32 của ref nên trùng bit khi hàng không có NaN. Hàng có NaN thì
+ * caller gọi lại ref (fa_ref_row). Hàng Sseen = 0 ghi +0.
+ */
+static void fa_half_row(int32_t dtype, const void *qa, const void *kb, const void *vb,
+                        void *ob, int64_t Sseen, int64_t D, int64_t sq0, int64_t sq1,
+                        int64_t sk0, int64_t sk1, int64_t sv0, int64_t sv1, int64_t so0,
+                        int64_t so1, float sc, int64_t i) {
     float m;
     float z = 0.0f;
     int64_t j;
     int64_t d;
 
-    (void)L;
     if (Sseen == 0) {
         for (d = 0; d < D; ++d) fa_store_f32(dtype, ob, i * so0 + d * so1, 0.0f);
+        return;
+    }
+    if (dtype != MLL_F32 && sq1 == 1 && sk1 == 1 && sv1 == 1) {
+        fa_half_row_unit(dtype, (const uint16_t *)qa + i * sq0, (const uint16_t *)kb,
+                         (const uint16_t *)vb, ob, Sseen, D, sk0, sv0, i * so0, so1, sc);
         return;
     }
     {
@@ -268,36 +346,6 @@ static void fa_w1_row_f32(int32_t dtype, const void *qa, const void *kb, const v
             break;
         }
         if (s > m) m = s;
-    }
-    if (dtype == MLL_F32) {
-        for (d = 0; d < D; ++d) fa_store_f32(dtype, ob, i * so0 + d * so1, 0.0f);
-        for (j = 0; j < Sseen; ++j) {
-            float t = 0.0f;
-            float s;
-            float u;
-            float e;
-            for (d = 0; d < D; ++d) {
-                float p = fa_load_f32(dtype, qa, i * sq0 + d * sq1) *
-                          fa_load_f32(dtype, kb, j * sk0 + d * sk1);
-                t = t + p;
-            }
-            s = sc * t;
-            u = s - m;
-            e = expf(u);
-            z = z + e;
-            for (d = 0; d < D; ++d) {
-                float w = e * fa_load_f32(dtype, vb, j * sv0 + d * sv1);
-                float a = fa_load_f32(dtype, ob, i * so0 + d * so1);
-                float na = a + w;
-                fa_store_f32(dtype, ob, i * so0 + d * so1, na);
-            }
-        }
-        for (d = 0; d < D; ++d) {
-            float a = fa_load_f32(dtype, ob, i * so0 + d * so1);
-            float y = a / z;
-            fa_store_f32(dtype, ob, i * so0 + d * so1, y);
-        }
-        return;
     }
     {
         float tile[64];
@@ -337,11 +385,11 @@ static void fa_w1_row_f32(int32_t dtype, const void *qa, const void *kb, const v
 
 /* ---- Cập nhật online một hàng theo một khối khóa bằng đường scalar ----
  *
- * Điểm từng khóa tính scalar như bước 1 của W1 (dot cộng theo d tăng từ
+ * Điểm từng khóa tính scalar như ref (dot cộng theo d tăng từ
  * +0, s = sc * t, mỗi phép một câu lệnh). Trạng thái (m, l, acc) nằm
  * ngoài và được cập nhật tại chỗ theo khóa tăng dần:
  * - s NaN hay -inf ở khóa được nhìn: đặt *badp = 1 và dừng hàng; fa_slice
- *   tính lại trọn hàng bằng thân W1 khi chốt khối Q (acc của hàng bị bỏ).
+ *   gọi ref cho trọn hàng khi chốt khối Q (acc của hàng bị bỏ).
  *   Khóa -inf có trọng số 0 nhưng 0 * V_j vẫn là NaN khi V_j là inf hay NaN,
  *   nên không bỏ qua nó được.
  * - m tăng lên ngưỡng hữu hạn lần đầu (m cũ = -inf): corr coi như 0 một
@@ -552,7 +600,7 @@ static int fa_input_ok(int64_t rows, int64_t cols, int64_t s0, int64_t s1) {
  * ghi vào ws cho tới khi chốt hàng ở fa_slice_*).
  *
  * Biên online: hàng có score NaN hay -inf -> bad[r] = 1, hàng P bằng 0,
- * acc/l bị bỏ và hàng được tính lại trọn bằng W1 ở chốt khối. m cũ = -inf
+ * acc/l bị bỏ và hàng được tính lại trọn bằng ref ở chốt khối. m cũ = -inf
  * (khối đầu của hàng) -> bỏ corr, acc đang toàn +0.
  * m mới == m cũ hữu hạn -> corr = 1, bỏ phép nhân acc.
  * m tăng hữu hạn: acc và l đều nhân corr = exp(m cũ - m mới).
@@ -780,7 +828,7 @@ static mll_status fa_gemm_f32(const fa_ctx *c, const unsigned char *qa,
             if (bad[r] || mn == INFINITY) {
                 /* mn == +inf: exp8 không mô phỏng đúng (d có thể NaN ở
                  * vị trí +inf); đánh dấu bad để hàng tính lại trọn bằng
-                 * W1 scalar như hàng NaN (đường dự phòng đã có). */
+                 * ref như hàng NaN. */
                 bad[r] = 1;
                 m[r] = mn;
                 for (cc = 0; cc < kn; ++cc) scores[r * kn + cc] = 0.0f;
@@ -866,13 +914,52 @@ static mll_status fa_gemm_f32(const fa_ctx *c, const unsigned char *qa,
  * FA_BLOCK_Q x FA_BLOCK_K và layout lát thuộc tập cblas thì qua GEMM;
  * mọi khối còn lại (chồng chéo causal gồm khối chéo, khối mép khi qn
  * hoặc kn nhỏ hơn cỡ khối, layout lát ngoài tập cblas) cập nhật scalar
- * từng hàng như W1 với khóa bị mask bị loại khỏi khoảng duyệt (tương
+ * từng hàng như ref với khóa bị mask bị loại khỏi khoảng duyệt (tương
  * đương -inf trước rowmax; khóa tương lai chứa NaN không bao giờ đọc).
- * Chốt khối Q: bad -> W1 trọn hàng ghi đè cả hàng; seen = 0 (chỉ khi
- * S = 0) -> ghi +0 không chia; còn lại out = acc / l một lượt cuối
- * (l = 0 khi mọi score được nhìn đều -inf thì acc/l ra NaN cả hàng,
- * đúng ngữ nghĩa ref của ca toàn -inf).
+ * Chốt khối Q: bad hoặc acc có phần tử không hữu hạn -> ref tính trọn hàng
+ * (fa_ref_row); seen = 0 (chỉ khi S = 0) -> ghi +0 không chia; còn lại
+ * out = acc / l một lượt cuối.
  */
+
+/* Hàng truy vấn i tính bằng chính kernel ref, trên lát 1 x D của q, out và seen khóa đầu của
+ * k, v. Ref không cần workspace và không gọi OpenBLAS. Tham số đã qua bước 1-11 nên lời gọi này
+ * không lỗi được; MLL_E_INVARIANT chỉ để phòng thủ như ở fa_gemm_*.
+ *
+ * Vì sao phải gọi ref thay vì chép lại công thức: xem nan_scan.h. Ngoài thứ tự toán hạng, khối
+ * GEMM còn cộng V theo thứ tự của OpenBLAS, và chính ref cũng giữ NaN khác nhau giữa đường SSE
+ * và đường vô hướng. */
+static mll_status fa_ref_row(const fa_ctx *c, const unsigned char *qa, const unsigned char *kb,
+                             const unsigned char *vb, unsigned char *ob, int64_t seen,
+                             int64_t i) {
+    const size_t e = mll_dtype_size(c->dtype);
+    const mll_tensor o = fa_desc(ob + (size_t)(i * c->so0) * e, c->dtype, 1, c->D, c->so0, c->so1);
+    const mll_tensor q =
+        fa_desc((void *)(qa + (size_t)(i * c->sq0) * e), c->dtype, 1, c->D, c->sq0, c->sq1);
+    const mll_tensor k = fa_desc((void *)kb, c->dtype, seen, c->D, c->sk0, c->sk1);
+    const mll_tensor v = fa_desc((void *)vb, c->dtype, seen, c->D, c->sv0, c->sv1);
+
+    return mll_dense_attention(&o, &q, &k, &v, c->sc64, 0, NULL, 0) == MLL_OK ? MLL_OK
+                                                                              : MLL_E_INVARIANT;
+}
+
+/* 1 khi mọi phần tử của acc hữu hạn. Xét cả inf chứ không chỉ NaN: V = inf ở một khóa có trọng số
+ * về 0 cho 0 * inf = NaN ở ref, còn ở đây có thể giữ inf vì acc được nhân dần với các corr > 0. */
+static int fa_finite_f64(const double *acc, int64_t n) {
+    int64_t bad = 0;
+    int64_t d;
+
+    for (d = 0; d < n; ++d) bad |= !(fabs(acc[d]) <= DBL_MAX);
+    return bad == 0;
+}
+
+static int fa_finite_f32(const float *acc, int64_t n) {
+    int32_t bad = 0;
+    int64_t d;
+
+    for (d = 0; d < n; ++d) bad |= !(fabsf(acc[d]) <= FLT_MAX);
+    return bad == 0;
+}
+
 static mll_status fa_slice_f64(const fa_ctx *c, const unsigned char *qa,
                                const unsigned char *kb, const unsigned char *vb,
                                unsigned char *ob) {
@@ -928,9 +1015,11 @@ static mll_status fa_slice_f64(const fa_ctx *c, const unsigned char *qa,
             if (c->is_causal != 0 && i + 1 < seen) {
                 seen = i + 1;
             }
-            if (bad[r]) {
-                fa_w1_row_f64(qad, kbd, vbd, obd, c->L, seen, c->D, c->sq0, c->sq1, c->sk0,
-                              c->sk1, c->sv0, c->sv1, c->so0, c->so1, c->sc64, i);
+            if (bad[r] || !fa_finite_f64(acc + r * c->D, c->D)) {
+                mll_status st = fa_ref_row(c, qa, kb, vb, ob, seen, i);
+                if (st != MLL_OK) {
+                    return st;
+                }
             } else if (seen == 0) {
                 for (d = 0; d < c->D; ++d) obd[i * c->so0 + d * c->so1] = 0.0;
             } else {
@@ -999,9 +1088,11 @@ static mll_status fa_slice_f32(const fa_ctx *c, const unsigned char *qa,
             if (c->is_causal != 0 && i + 1 < seen) {
                 seen = i + 1;
             }
-            if (bad[r]) {
-                fa_w1_row_f32(MLL_F32, qa, kb, vb, ob, c->L, seen, c->D, c->sq0, c->sq1,
-                              c->sk0, c->sk1, c->sv0, c->sv1, c->so0, c->so1, c->sc32, i);
+            if (bad[r] || !fa_finite_f32(acc + r * c->D, c->D)) {
+                mll_status st = fa_ref_row(c, qa, kb, vb, ob, seen, i);
+                if (st != MLL_OK) {
+                    return st;
+                }
             } else if (seen == 0) {
                 for (d = 0; d < c->D; ++d) obd[i * c->so0 + d * c->so1] = 0.0f;
             } else if (c->so1 == 1 && l[r] > 0.0f && l[r] < INFINITY) {
@@ -1027,8 +1118,8 @@ static mll_status fa_slice_f32(const fa_ctx *c, const unsigned char *qa,
     return MLL_OK;
 }
 
-/* bf16/f16 đợt đầu: toàn lát chạy thân W1 như ref (nâng f32 chính xác
- * bằng fa_load_f32), nên bit-identical với ref. ws đã kiểm ở bước 12
+/* bf16/f16: toàn lát chạy từng hàng như ref (nâng f32 chính xác bằng
+ * fa_load_f32); hàng ra NaN thì gọi lại ref. ws đã kiểm ở bước 12
  * theo công thức chung nhưng không dùng tới ở đường này. */
 static mll_status fa_slice_half(const fa_ctx *c, const unsigned char *qa,
                                 const unsigned char *kb, const unsigned char *vb,
@@ -1040,8 +1131,15 @@ static mll_status fa_slice_half(const fa_ctx *c, const unsigned char *qa,
         if (c->is_causal != 0 && i + 1 < seen) {
             seen = i + 1;
         }
-        fa_w1_row_f32(c->dtype, qa, kb, vb, ob, c->L, seen, c->D, c->sq0, c->sq1, c->sk0,
-                      c->sk1, c->sv0, c->sv1, c->so0, c->so1, c->sc32, i);
+        fa_half_row(c->dtype, qa, kb, vb, ob, seen, c->D, c->sq0, c->sq1, c->sk0, c->sk1,
+                    c->sv0, c->sv1, c->so0, c->so1, c->sc32, i);
+        if (mll_row_has_nan(c->dtype, ob + (size_t)(i * c->so0) * sizeof(uint16_t), c->D,
+                            c->so1)) {
+            mll_status st = fa_ref_row(c, qa, kb, vb, ob, seen, i);
+            if (st != MLL_OK) {
+                return st;
+            }
+        }
     }
     return MLL_OK;
 }

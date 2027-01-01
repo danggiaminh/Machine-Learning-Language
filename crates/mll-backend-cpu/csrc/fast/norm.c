@@ -7,8 +7,12 @@
  * scalar acc8; trùng bit ref ở mọi D, mọi stride. Vòng áp chuẩn hóa cuối
  * bằng vec8 mul/add tách riêng (không FMA) và widen/narrow half. f64 giữ
  * scalar nguyên văn. Workspace vẫn 0.
+ * Đầu ra có NaN thì cả lời gọi chạy lại bằng kernel ref để trùng cả bit của NaN (nan_scan.h).
+ * f32 đường unit: tổng của 4 hàng tính xen kẽ, và chỉ quét hàng mà bit NaN có thể lệch (xem
+ * nm_rms_apply, nm_ln_apply).
  */
 #include "ref/norm.h"
+#include "fast/nan_scan.h"
 
 #include <float.h>
 #include <math.h>
@@ -377,16 +381,21 @@ static void nm_narrow8(uint16_t *p, __m256 v, int is_bf16) {
     }
 }
 
-static void nm_rms_row_f32_unit(float *o, const float *x, const float *w, int64_t n, float eps) {
+/*
+ * ---- Đường unit f32 ----
+ * Mỗi hàng gồm hai phần: các tổng (bị giới hạn bởi độ trễ phép cộng, vì thứ tự cộng trong một hàng
+ * phải giữ như ref) và vòng áp chuẩn hoá. Các hàm *4 tính tổng của NM_BLOCK hàng xen kẽ: mỗi hàng có
+ * bộ tích luỹ riêng, cùng số hạng, cùng thứ tự, nên trùng bit với khi tính từng hàng, mà không hàng
+ * nào phải chờ hàng nào. Số hạng e * e của một float nâng lên double là chính xác (48 bit định trị),
+ * nên fmadd(e, e, a) làm tròn đúng một lần giống a + e * e.
+ */
+#define NM_BLOCK 4
+
+static double nm_sumsq_row(const float *x, int64_t n) {
     int64_t j;
     __m256d A0 = _mm256_setzero_pd();
     __m256d A1 = _mm256_setzero_pd();
     double s;
-    double sd;
-    float m;
-    float a;
-    float t;
-    float r;
 
     /* Σx² bằng acc8: khối 8 đầy vec, đuôi scalar tăng dần; trùng bit ref. */
     for (j = 0; j + 8 <= n; j += 8) {
@@ -398,94 +407,248 @@ static void nm_rms_row_f32_unit(float *o, const float *x, const float *w, int64_
         double q = e * e;
         s = s + q;
     }
-    sd = s / (double)n;
-    m = (float)sd;
-    a = m + eps;
-    t = sqrtf(a);
-    r = 1.0f / t;
-    {
-        __m256 vr = _mm256_set1_ps(r);
-        int64_t v = 0;
-        for (; v + 8 <= n; v += 8) {
-            __m256 u = _mm256_mul_ps(_mm256_loadu_ps(x + v), vr);
-            _mm256_storeu_ps(o + v, _mm256_mul_ps(u, _mm256_loadu_ps(w + v)));
+    return s;
+}
+
+/* Cộng e * e của bốn float từ mỗi con trỏ vào hai bộ tích luỹ: A0 là làn 0..3, A1 là làn 4..7 của
+ * acc8. Macro, không phải vòng lặp trên mảng: tám bộ tích luỹ phải nằm trong thanh ghi. */
+#define NM_FMA8(A0, A1, lo, hi)                                                                   \
+    do {                                                                                           \
+        __m256d e0 = _mm256_cvtps_pd(lo);                                                          \
+        __m256d e1 = _mm256_cvtps_pd(hi);                                                          \
+        A0 = _mm256_fmadd_pd(e0, e0, A0);                                                          \
+        A1 = _mm256_fmadd_pd(e1, e1, A1);                                                          \
+    } while (0)
+
+/* Đuôi vô hướng của một hàng sau khối 8, từ phần tử j. */
+static double nm_sumsq_tail(const float *x, int64_t j, int64_t n, double s) {
+    for (; j < n; ++j) {
+        double e = (double)x[j];
+        double q = e * e;
+        s = s + q;
+    }
+    return s;
+}
+
+static void nm_sumsq_block(const float *const x[NM_BLOCK], int64_t n, double s[NM_BLOCK]) {
+    const float *x0 = x[0];
+    const float *x1 = x[1];
+    const float *x2 = x[2];
+    const float *x3 = x[3];
+    __m256d A0 = _mm256_setzero_pd(), B0 = _mm256_setzero_pd();
+    __m256d A1 = _mm256_setzero_pd(), B1 = _mm256_setzero_pd();
+    __m256d A2 = _mm256_setzero_pd(), B2 = _mm256_setzero_pd();
+    __m256d A3 = _mm256_setzero_pd(), B3 = _mm256_setzero_pd();
+    int64_t j;
+
+    for (j = 0; j + 8 <= n; j += 8) {
+        NM_FMA8(A0, B0, _mm_loadu_ps(x0 + j), _mm_loadu_ps(x0 + j + 4));
+        NM_FMA8(A1, B1, _mm_loadu_ps(x1 + j), _mm_loadu_ps(x1 + j + 4));
+        NM_FMA8(A2, B2, _mm_loadu_ps(x2 + j), _mm_loadu_ps(x2 + j + 4));
+        NM_FMA8(A3, B3, _mm_loadu_ps(x3 + j), _mm_loadu_ps(x3 + j + 4));
+    }
+    s[0] = nm_sumsq_tail(x0, j, n, nm_hfold8(A0, B0));
+    s[1] = nm_sumsq_tail(x1, j, n, nm_hfold8(A1, B1));
+    s[2] = nm_sumsq_tail(x2, j, n, nm_hfold8(A2, B2));
+    s[3] = nm_sumsq_tail(x3, j, n, nm_hfold8(A3, B3));
+}
+
+/* Trả 1 khi hàng ra có thể mang NaN mà bit khác ref, tức r không hữu hạn hoặc bằng 0: x có NaN
+ * hay inf, hoặc mean(x²) + eps bằng 0 hay tràn. Với 0 < r < inf, x hữu hạn và u = x * r bị chặn,
+ * nên phép u * w có nhiều nhất một toán hạng NaN (của w) hay là 0 * inf: bit không phụ thuộc thứ tự
+ * toán hạng. */
+static int nm_rms_apply(float *o, const float *x, const float *w, int64_t n, double s, float eps) {
+    double sd = s / (double)n;
+    float m = (float)sd;
+    float a = m + eps;
+    float t = sqrtf(a);
+    float r = 1.0f / t;
+    __m256 vr = _mm256_set1_ps(r);
+    int64_t v = 0;
+
+    for (; v + 8 <= n; v += 8) {
+        __m256 u = _mm256_mul_ps(_mm256_loadu_ps(x + v), vr);
+        _mm256_storeu_ps(o + v, _mm256_mul_ps(u, _mm256_loadu_ps(w + v)));
+    }
+    for (; v < n; ++v) {
+        float u = x[v] * r;
+        o[v] = u * w[v];
+    }
+    return !(r > 0.0f && r < INFINITY);
+}
+
+/* mu: cùng chứng minh ở nm_ln_row_f32 (cùng số hạng double, cùng thứ tự j = 0..D-1). */
+static void nm_mean_block(const float *const x[NM_BLOCK], int64_t n, int rows, float mu[NM_BLOCK],
+                          float mu_lo[NM_BLOCK]) {
+    double s[NM_BLOCK] = {0.0};
+    int64_t j;
+    int k;
+
+    if (rows == NM_BLOCK) {
+        double s0 = 0.0;
+        double s1 = 0.0;
+        double s2 = 0.0;
+        double s3 = 0.0;
+        for (j = 0; j < n; ++j) {
+            s0 = s0 + (double)x[0][j];
+            s1 = s1 + (double)x[1][j];
+            s2 = s2 + (double)x[2][j];
+            s3 = s3 + (double)x[3][j];
         }
-        for (; v < n; ++v) {
-            float u = x[v] * r;
-            o[v] = u * w[v];
+        s[0] = s0;
+        s[1] = s1;
+        s[2] = s2;
+        s[3] = s3;
+    } else {
+        for (k = 0; k < rows; ++k) {
+            double acc = 0.0;
+            for (j = 0; j < n; ++j) {
+                acc = acc + (double)x[k][j];
+            }
+            s[k] = acc;
         }
+    }
+    for (k = 0; k < rows; ++k) {
+        double md = s[k] / (double)n;
+        mu[k] = (float)md;
+        mu_lo[k] = (float)(md - (double)mu[k]);
     }
 }
 
-static void nm_ln_row_f32_unit(float *o, const float *x, const float *w, const float *b, int64_t n,
-                               float eps) {
-    const float *xp = x;
-    int64_t j;
-    double s = 0.0;
-    double md;
-    double q;
-    double vd;
-    float mu;
-    float mu_lo;
-    float var;
-    float a;
-    float t;
-    float r;
-
-    /* mu: cùng chứng minh ở nm_ln_row_f32 (cùng số hạng double, cùng thứ tự j = 0..D-1). */
-    for (j = 0; j < n; ++j) {
-        float xj = *xp;
-        double xd = (double)xj;
-        s = s + xd;
-        ++xp;
-    }
-    md = s / (double)n;
-    mu = (float)md;
-    mu_lo = (float)(md - (double)mu);
-    /* var: acc8; d = x - mu bằng sub_ps f32, trùng phép scalar; trùng bit ref. */
-    {
-        __m256 vmu = _mm256_set1_ps(mu);
-        __m256 vmu_lo = _mm256_set1_ps(mu_lo);
-        __m256d A0 = _mm256_setzero_pd();
-        __m256d A1 = _mm256_setzero_pd();
-        for (j = 0; j + 8 <= n; j += 8) {
-            __m256 d = _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(x + j), vmu), vmu_lo);
-            nm_sq8(d, &A0, &A1);
-        }
-        q = nm_hfold8(A0, A1);
-    }
+/* Σd² bằng acc8, d = (x - mu) - mu_lo bằng phép trừ f32, trùng phép scalar; trùng bit ref. */
+static double nm_ssd_tail(const float *x, int64_t j, int64_t n, float mu, float mu_lo, double q) {
     for (; j < n; ++j) {
         float d = (x[j] - mu) - mu_lo;
         double e = (double)d;
         double d2 = e * e;
         q = q + d2;
     }
-    vd = q / (double)n;
-    var = (float)vd;
-    a = var + eps;
-    t = sqrtf(a);
-    r = 1.0f / t;
+    return q;
+}
+
+static __m128 nm_dev4(const float *x, __m128 mu, __m128 mu_lo) {
+    return _mm_sub_ps(_mm_sub_ps(_mm_loadu_ps(x), mu), mu_lo);
+}
+
+static double nm_ssd_row(const float *x, int64_t n, float mu, float mu_lo) {
+    __m128 vmu = _mm_set1_ps(mu);
+    __m128 vlo = _mm_set1_ps(mu_lo);
+    __m256d A0 = _mm256_setzero_pd(), B0 = _mm256_setzero_pd();
+    int64_t j;
+
+    for (j = 0; j + 8 <= n; j += 8) {
+        NM_FMA8(A0, B0, nm_dev4(x + j, vmu, vlo), nm_dev4(x + j + 4, vmu, vlo));
+    }
+    return nm_ssd_tail(x, j, n, mu, mu_lo, nm_hfold8(A0, B0));
+}
+
+static void nm_ssd_block(const float *const x[NM_BLOCK], int64_t n, int rows,
+                         const float mu[NM_BLOCK], const float mu_lo[NM_BLOCK],
+                         double q[NM_BLOCK]) {
+    int k;
+
+    if (rows != NM_BLOCK) {
+        for (k = 0; k < rows; ++k) {
+            q[k] = nm_ssd_row(x[k], n, mu[k], mu_lo[k]);
+        }
+        return;
+    }
     {
-        __m256 vr = _mm256_set1_ps(r);
-        __m256 vmu = _mm256_set1_ps(mu);
-        __m256 vmu_lo = _mm256_set1_ps(mu_lo);
-        int64_t v = 0;
-        for (; v + 8 <= n; v += 8) {
-            __m256 d = _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(x + v), vmu), vmu_lo);
-            __m256 u = _mm256_mul_ps(d, vr);
-            __m256 y = _mm256_add_ps(_mm256_mul_ps(u, _mm256_loadu_ps(w + v)),
-                                     _mm256_loadu_ps(b + v));
-            _mm256_storeu_ps(o + v, y);
+        const float *x0 = x[0];
+        const float *x1 = x[1];
+        const float *x2 = x[2];
+        const float *x3 = x[3];
+        __m128 m0 = _mm_set1_ps(mu[0]), l0 = _mm_set1_ps(mu_lo[0]);
+        __m128 m1 = _mm_set1_ps(mu[1]), l1 = _mm_set1_ps(mu_lo[1]);
+        __m128 m2 = _mm_set1_ps(mu[2]), l2 = _mm_set1_ps(mu_lo[2]);
+        __m128 m3 = _mm_set1_ps(mu[3]), l3 = _mm_set1_ps(mu_lo[3]);
+        __m256d A0 = _mm256_setzero_pd(), B0 = _mm256_setzero_pd();
+        __m256d A1 = _mm256_setzero_pd(), B1 = _mm256_setzero_pd();
+        __m256d A2 = _mm256_setzero_pd(), B2 = _mm256_setzero_pd();
+        __m256d A3 = _mm256_setzero_pd(), B3 = _mm256_setzero_pd();
+        int64_t j;
+
+        for (j = 0; j + 8 <= n; j += 8) {
+            NM_FMA8(A0, B0, nm_dev4(x0 + j, m0, l0), nm_dev4(x0 + j + 4, m0, l0));
+            NM_FMA8(A1, B1, nm_dev4(x1 + j, m1, l1), nm_dev4(x1 + j + 4, m1, l1));
+            NM_FMA8(A2, B2, nm_dev4(x2 + j, m2, l2), nm_dev4(x2 + j + 4, m2, l2));
+            NM_FMA8(A3, B3, nm_dev4(x3 + j, m3, l3), nm_dev4(x3 + j + 4, m3, l3));
         }
-        for (; v < n; ++v) {
-            float d = (x[v] - mu) - mu_lo;
-            float u = d * r;
-            o[v] = u * w[v] + b[v];
-        }
+        q[0] = nm_ssd_tail(x0, j, n, mu[0], mu_lo[0], nm_hfold8(A0, B0));
+        q[1] = nm_ssd_tail(x1, j, n, mu[1], mu_lo[1], nm_hfold8(A1, B1));
+        q[2] = nm_ssd_tail(x2, j, n, mu[2], mu_lo[2], nm_hfold8(A2, B2));
+        q[3] = nm_ssd_tail(x3, j, n, mu[3], mu_lo[3], nm_hfold8(A3, B3));
     }
 }
 
-/* bf16: widen chính xác khi đọc, tính f32, RNE một lần khi ghi; như nm_ld/nm_st. */
+/* Trả 1 khi r không nằm trong (0, inf). Khi r nằm trong, x và mu hữu hạn, u = d * r bị chặn, nên
+ * u * w có nhiều nhất một toán hạng NaN. Phép cộng bias sau đó chỉ gặp hai NaN khi bias có NaN:
+ * người gọi phải quét bias. */
+static int nm_ln_apply(float *o, const float *x, const float *w, const float *b, int64_t n,
+                       float mu, float mu_lo, double q, float eps) {
+    double vd = q / (double)n;
+    float var = (float)vd;
+    float a = var + eps;
+    float t = sqrtf(a);
+    float r = 1.0f / t;
+    __m256 vr = _mm256_set1_ps(r);
+    __m256 vmu = _mm256_set1_ps(mu);
+    __m256 vmu_lo = _mm256_set1_ps(mu_lo);
+    int64_t v = 0;
+
+    for (; v + 8 <= n; v += 8) {
+        __m256 d = _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(x + v), vmu), vmu_lo);
+        __m256 u = _mm256_mul_ps(d, vr);
+        __m256 y = _mm256_add_ps(_mm256_mul_ps(u, _mm256_loadu_ps(w + v)), _mm256_loadu_ps(b + v));
+        _mm256_storeu_ps(o + v, y);
+    }
+    for (; v < n; ++v) {
+        float d = (x[v] - mu) - mu_lo;
+        float u = d * r;
+        o[v] = u * w[v] + b[v];
+    }
+    return !(r > 0.0f && r < INFINITY);
+}
+
+/* Tới NM_BLOCK hàng unit f32 ở các offset oo[k], ox[k]. Bit k của giá trị trả về bật khi hàng k
+ * cần quét NaN. Hàng còn lẻ (rows < NM_BLOCK) tính tuần tự. */
+static unsigned nm_block_f32(int op, const nm_iter *it, float *od, const float *xd,
+                             const float *w, const float *b, const int64_t oo[NM_BLOCK],
+                             const int64_t ox[NM_BLOCK], int rows, float eps) {
+    const float *x[NM_BLOCK] = {NULL};
+    int64_t n = it->n;
+    unsigned scan = 0u;
+    int k;
+
+    for (k = 0; k < rows; ++k) {
+        x[k] = xd + ox[k];
+    }
+    if (op == NM_RMS) {
+        double sq[NM_BLOCK] = {0.0};
+        if (rows == NM_BLOCK) {
+            nm_sumsq_block(x, n, sq);
+        } else {
+            for (k = 0; k < rows; ++k) {
+                sq[k] = nm_sumsq_row(x[k], n);
+            }
+        }
+        for (k = 0; k < rows; ++k) {
+            scan |= (unsigned)nm_rms_apply(od + oo[k], x[k], w, n, sq[k], eps) << k;
+        }
+    } else {
+        float mu[NM_BLOCK] = {0.0f};
+        float mu_lo[NM_BLOCK] = {0.0f};
+        double q[NM_BLOCK] = {0.0};
+        nm_mean_block(x, n, rows, mu, mu_lo);
+        nm_ssd_block(x, n, rows, mu, mu_lo, q);
+        for (k = 0; k < rows; ++k) {
+            scan |= (unsigned)nm_ln_apply(od + oo[k], x[k], w, b, n, mu[k], mu_lo[k], q[k], eps)
+                    << k;
+        }
+    }
+    return scan;
+}
+
 static void nm_rms_row_bf16_unit(uint16_t *o, const uint16_t *x, const uint16_t *w, int64_t n,
                                  float eps) {
     int64_t j;
@@ -723,16 +886,6 @@ static void nm_row(int op, int32_t dtype, const nm_iter *it, void *od, const voi
     }
     if (it->unit) {
         switch (dtype) {
-        case MLL_F32: {
-            float *o = (float *)od + oo;
-            const float *x = (const float *)xd + ox;
-            if (op == NM_RMS) {
-                nm_rms_row_f32_unit(o, x, (const float *)wd, it->n, eps_f);
-            } else {
-                nm_ln_row_f32_unit(o, x, (const float *)wd, (const float *)bd, it->n, eps_f);
-            }
-            break;
-        }
         case MLL_BF16: {
             uint16_t *o = (uint16_t *)od + oo;
             const uint16_t *x = (const uint16_t *)xd + ox;
@@ -754,7 +907,7 @@ static void nm_row(int op, int32_t dtype, const nm_iter *it, void *od, const voi
             break;
         }
         default:
-            break; /* bước 3, 12 đã chặn */
+            break; /* bước 3, 12 đã chặn; f32 unit đi nm_block_f32 */
         }
         return;
     }
@@ -770,9 +923,19 @@ static void nm_row(int op, int32_t dtype, const nm_iter *it, void *od, const voi
     }
 }
 
-/* Duyệt các hàng theo thứ tự hàng của out; offset luôn nằm trong khoảng đã kiểm ở bước 8. */
-static void nm_run(int op, int32_t dtype, const nm_iter *it, void *od, const void *xd,
-                   const void *wd, const void *bd, double eps, float eps_f) {
+/* Duyệt các hàng theo thứ tự hàng của out; offset luôn nằm trong khoảng đã kiểm ở bước 8.
+ * f32 unit gom NM_BLOCK hàng một lần (nm_block_f32). Trả 1 và dừng khi một hàng vừa ghi có NaN cần
+ * tính lại bằng ref: đường f32 unit chỉ quét hàng mà nm_block_f32 đánh dấu (layernorm có NaN trong
+ * bias thì quét mọi hàng), các đường khác quét mọi hàng. */
+static int nm_run(int op, int32_t dtype, const nm_iter *it, void *od, const void *xd,
+                  const void *wd, const void *bd, double eps, float eps_f) {
+    const size_t e = mll_dtype_size(dtype);
+    const int block = it->unit && dtype == MLL_F32;
+    const unsigned all =
+        (block && op == NM_LN && mll_row_has_nan(MLL_F32, bd, it->n, 1)) ? (1u << NM_BLOCK) - 1u : 0u;
+    int64_t bo[NM_BLOCK] = {0};
+    int64_t bx[NM_BLOCK] = {0};
+    int rows = 0;
     int64_t idx[MLL_MAX_DIMS];
     int64_t oo = 0;
     int64_t ox = 0;
@@ -782,7 +945,17 @@ static void nm_run(int op, int32_t dtype, const nm_iter *it, void *od, const voi
         idx[d] = 0;
     }
     for (;;) {
-        nm_row(op, dtype, it, od, xd, wd, bd, oo, ox, eps, eps_f);
+        if (block) {
+            bo[rows] = oo;
+            bx[rows] = ox;
+            ++rows;
+        } else {
+            nm_row(op, dtype, it, od, xd, wd, bd, oo, ox, eps, eps_f);
+            if (mll_row_has_nan(dtype, (const unsigned char *)od + (size_t)oo * e, it->n,
+                                it->iso)) {
+                return 1;
+            }
+        }
         d = it->nd - 1;
         while (d >= 0) {
             if (idx[d] + 1 < it->shape[d]) {
@@ -796,8 +969,21 @@ static void nm_run(int op, int32_t dtype, const nm_iter *it, void *od, const voi
             idx[d] = 0;
             --d;
         }
+        if (rows == NM_BLOCK || (rows > 0 && d < 0)) {
+            unsigned scan = all | nm_block_f32(op, it, (float *)od, (const float *)xd,
+                                               (const float *)wd, (const float *)bd, bo, bx, rows,
+                                               eps_f);
+            int k;
+            for (k = 0; k < rows; ++k) {
+                if (((scan >> k) & 1u) != 0u &&
+                    mll_row_has_nan(MLL_F32, (const float *)od + bo[k], it->n, 1)) {
+                    return 1;
+                }
+            }
+            rows = 0;
+        }
         if (d < 0) {
-            break;
+            return 0;
         }
     }
 }
@@ -1111,8 +1297,11 @@ static mll_status nm_exec(int op, const mll_tensor *out, const mll_tensor *x,
     }
     eps_f = (float)eps; /* bước 4 bảo đảm hữu hạn với họ f32 */
     /* 13: từ đây chỉ ghi, không còn đường trả lỗi. */
-    nm_run(op, out->dtype, &it, out->data, x->data, weight->data,
-           (op == NM_LN) ? bias->data : NULL, eps, eps_f);
+    if (nm_run(op, out->dtype, &it, out->data, x->data, weight->data,
+               (op == NM_LN) ? bias->data : NULL, eps, eps_f)) {
+        return (op == NM_LN) ? mll_layernorm(out, x, weight, bias, eps, NULL, 0)
+                             : mll_rmsnorm(out, x, weight, eps, NULL, 0);
+    }
     return MLL_OK;
 }
 

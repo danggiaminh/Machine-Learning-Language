@@ -119,7 +119,8 @@
  * Độ lệch có chủ đích so với ref, ghi trong header của op: thứ tự cộng (K tăng dần ở mode
  * vec/tail/f64; hai accumulator rồi cây cộng ngang ở mode dot) khác OpenBLAS, FMA tường
  * minh giữ tích chưa làm tròn, hình dạng NaN như ref (0*Inf vẫn NaN) nhưng payload NaN có
- * thể khác. Ca tràn (inf, NaN) theo thứ tự cộng của từng mode ở trên.
+ * thể khác; dispatcher tính lại bằng ref khi out có NaN (mll_matmul_avx2_needs_recheck).
+ * Ca tràn (inf, NaN) theo thứ tự cộng của từng mode ở trên.
  *
  * Đa luồng: hai đường slice khối (f32/bf16/f16 và f64) chia lát thành lưới tile
  * hàng FA_MC x cột FA_NC trên output rời nhau rồi phát cho pool trong fa_executor do caller cấp
@@ -141,6 +142,7 @@
  * bằng cflags.txt); giữ define để phần còn lại của TU này không đổi. */
 #define _GNU_SOURCE 1
 #include "ref/matmul.h"
+#include "fast/nan_scan.h"
 
 #include <errno.h>
 #include <float.h>
@@ -3401,4 +3403,160 @@ MLL_API mll_status mll_matmul_avx2_ctx(fa_executor *exec, const mll_tensor *out,
                                        const mll_tensor *a, const mll_tensor *b, void *ws,
                                        size_t ws_bytes) {
     return fa_matmul_impl(exec, out, a, b, ws, ws_bytes);
+}
+
+MLL_API int mll_matmul_avx2_has_nan(const mll_tensor *out) {
+    int64_t index[MLL_MAX_DIMS] = {0};
+    int32_t outer[MLL_MAX_DIMS];
+    int32_t outer_n = 0;
+    int64_t n = 1; /* đoạn trong cùng: n phần tử cách nhau s, gộp các chiều liền nhau */
+    int64_t s = 1;
+    int64_t off = 0;
+    size_t elem;
+    int32_t d;
+
+    for (d = out->ndim - 1; d >= 0; --d) {
+        const int64_t len = out->shape[d];
+
+        if (len == 0) {
+            return 0;
+        }
+        if (len == 1) {
+            continue;
+        }
+        if (n == 1) {
+            n = len;
+            s = out->stride[d];
+        } else if (outer_n == 0 && out->stride[d] == n * s) {
+            n *= len;
+        } else {
+            outer[outer_n++] = d;
+        }
+    }
+    elem = out->dtype == MLL_F64 ? 8u : out->dtype == MLL_F32 ? 4u : 2u;
+    for (;;) {
+        if (mll_row_has_nan(out->dtype, (const unsigned char *)out->data + (size_t)off * elem, n, s)) {
+            return 1;
+        }
+        for (d = 0; d < outer_n; ++d) {
+            const int32_t dim = outer[d];
+
+            off += out->stride[dim];
+            if (++index[d] < out->shape[dim]) {
+                break;
+            }
+            off -= out->stride[dim] * out->shape[dim];
+            index[d] = 0;
+        }
+        if (d == outer_n) {
+            return 0;
+        }
+    }
+}
+
+/* Trị tuyệt đối lớn nhất (mẫu bit) của các phần tử một tensor f32, bf16 hoặc f16. NaN lớn hơn inf
+ * theo mẫu bit, nên giá trị >= mẫu của inf nghĩa là có NaN hay inf. Tensor rỗng trả 0. */
+static uint32_t fa_max_abs_bits(const mll_tensor *t) {
+    int64_t index[MLL_MAX_DIMS] = {0};
+    const int64_t n = t->ndim > 0 ? t->shape[t->ndim - 1] : 1;
+    const int64_t s = t->ndim > 0 ? t->stride[t->ndim - 1] : 1;
+    int64_t off = 0;
+    uint32_t top = 0u;
+    int32_t d;
+
+    for (d = 0; d < t->ndim; ++d) {
+        if (t->shape[d] == 0) {
+            return 0u;
+        }
+    }
+    for (;;) {
+        int64_t i = 0;
+        if (t->dtype == MLL_F32) {
+            const uint32_t *v = (const uint32_t *)t->data + off;
+            if (s == 1) {
+                const __m256i mask = _mm256_set1_epi32(0x7FFFFFFF);
+                __m256i m = _mm256_setzero_si256();
+                __m128i h;
+                for (; i + 8 <= n; i += 8) {
+                    __m256i x = _mm256_loadu_si256((const __m256i *)(const void *)(v + i));
+                    m = _mm256_max_epu32(m, _mm256_and_si256(x, mask));
+                }
+                h = _mm_max_epu32(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
+                h = _mm_max_epu32(h, _mm_shuffle_epi32(h, 0x4E));
+                h = _mm_max_epu32(h, _mm_shuffle_epi32(h, 0xB1));
+                if ((uint32_t)_mm_cvtsi128_si32(h) > top) {
+                    top = (uint32_t)_mm_cvtsi128_si32(h);
+                }
+            }
+            for (; i < n; ++i) {
+                const uint32_t x = v[i * s] & 0x7FFFFFFFu;
+                top = x > top ? x : top;
+            }
+        } else {
+            const uint16_t *v = (const uint16_t *)t->data + off;
+            for (; i < n; ++i) {
+                const uint32_t x = (uint32_t)v[i * s] & 0x7FFFu;
+                top = x > top ? x : top;
+            }
+        }
+        for (d = t->ndim - 2; d >= 0; --d) {
+            if (index[d] + 1 < t->shape[d]) {
+                index[d] += 1;
+                off += t->stride[d];
+                break;
+            }
+            off -= t->stride[d] * index[d];
+            index[d] = 0;
+        }
+        if (d < 0) {
+            return top;
+        }
+    }
+}
+
+/* Giá trị của mẫu bit trị tuyệt đối hữu hạn. */
+static double fa_abs_value(int32_t dtype, uint32_t bits) {
+    float f;
+
+    if (dtype == MLL_F16) {
+        return (double)_cvtsh_ss((unsigned short)bits);
+    }
+    if (dtype == MLL_BF16) {
+        bits <<= 16;
+    }
+    memcpy(&f, &bits, sizeof f);
+    return (double)f;
+}
+
+/* Số phần tử, chặn trên ở INT64_MAX / 4 để người gọi cộng hai giá trị không tràn. */
+static int64_t fa_numel_capped(const mll_tensor *t) {
+    int64_t n = 1;
+    int32_t d;
+
+    for (d = 0; d < t->ndim; ++d) {
+        if (__builtin_mul_overflow(n, t->shape[d], &n) || n > INT64_MAX / 4) {
+            return INT64_MAX / 4;
+        }
+    }
+    return n;
+}
+
+MLL_API int mll_matmul_avx2_needs_recheck(const mll_tensor *out, const mll_tensor *a,
+                                          const mll_tensor *b) {
+    if (a->dtype != MLL_F64 && fa_numel_capped(a) + fa_numel_capped(b) <= fa_numel_capped(out) / 2) {
+        const uint32_t inf = a->dtype == MLL_F32 ? 0x7F800000u : a->dtype == MLL_BF16 ? 0x7F80u : 0x7C00u;
+        const uint32_t ta = fa_max_abs_bits(a);
+        const uint32_t tb = fa_max_abs_bits(b);
+
+        if (ta < inf && tb < inf) {
+            /* Mọi tổng riêng của K tích không vượt K * max|a| * max|b| * (1 + 2^-24)^K; dưới 1e38
+             * thì không phép nhân hay cộng f32 nào tràn, nên không sinh inf - inf. */
+            const double bound = (double)a->shape[a->ndim - 1] * fa_abs_value(a->dtype, ta) *
+                                 fa_abs_value(b->dtype, tb);
+            if (bound < 1e38) {
+                return 0;
+            }
+        }
+    }
+    return mll_matmul_avx2_has_nan(out);
 }

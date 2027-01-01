@@ -1,5 +1,5 @@
 /*
- * vk_abi.h: phần Vulkan 1.0 (cùng hai extension hỏi và bật float controls) mà vk_matmul.c dùng,
+ * vk_abi.h: phần Vulkan 1.0 (cùng các extension hỏi float controls và giới hạn bộ nhớ) mà vk_matmul.c dùng,
  * khai báo tay như cblas ở ref/matmul.c, nên build không cần Vulkan SDK hay header. Tên kiểu và hằng có tiền tố mll_/MLL_ để chương trình kiểm có
  * thể include cả vulkan.h thật và so sizeof, offsetof, giá trị hằng.
  *
@@ -47,7 +47,9 @@ enum {
     MLL_VK_ST_COMMAND_BUFFER_BEGIN_INFO = 42,
     MLL_VK_ST_MEMORY_BARRIER = 46,
     MLL_VK_ST_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
+    MLL_VK_ST_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES = 1000168000,
     MLL_VK_ST_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES = 1000197000,
+    MLL_VK_ST_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES = 1000413001,
 
     MLL_VK_API_VERSION_1_0 = 1 << 22,
     MLL_VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1,
@@ -269,6 +271,21 @@ typedef struct mll_VkPhysicalDeviceFloatControlsProperties {
     uint32_t shaderRoundingModeRTZFloat32;
     uint32_t shaderRoundingModeRTZFloat64;
 } mll_VkPhysicalDeviceFloatControlsProperties;
+
+/* VK_KHR_maintenance3: trần của một lần cấp phát. */
+typedef struct mll_VkPhysicalDeviceMaintenance3Properties {
+    int32_t sType;
+    void *pNext;
+    uint32_t maxPerSetDescriptors;
+    uint64_t maxMemoryAllocationSize;
+} mll_VkPhysicalDeviceMaintenance3Properties;
+
+/* VK_KHR_maintenance4: trần kích thước của một VkBuffer. */
+typedef struct mll_VkPhysicalDeviceMaintenance4Properties {
+    int32_t sType;
+    void *pNext;
+    uint64_t maxBufferSize;
+} mll_VkPhysicalDeviceMaintenance4Properties;
 
 /* Con trỏ hàm chung mà vkGetInstanceProcAddr trả; ép sang đúng chữ ký trước khi gọi. */
 typedef void (*mll_PFN_vkVoidFunction)(void);

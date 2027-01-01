@@ -184,6 +184,10 @@ MLL_API mll_status mll_dense_attention_backward(const mll_tensor *grad_q,
  *   grad_k/grad_v theo offset vật lý của k/v), dot và axpy theo d bằng
  *   AVX2+FMA. Thứ tự cộng và làm tròn khác ref nên so theo dung sai,
  *   không so bit; NaN/inf lan như ref.
+ * - Gradient không hữu hạn: khi grad_q, grad_k hay grad_v có NaN hoặc inf, cả
+ *   lời gọi chạy lại bằng ref trong cùng ws (need tối thiểu đã là need của
+ *   ref), nên mọi phần tử trùng bit với ref, kể cả dấu và payload của NaN.
+ *   Ngoại lệ: đầu vào hữu hạn mà chỉ tổng dở dang của ref bị tràn.
  * - Không gọi BLAS (không cần chốt OpenBLAS), chỉ libm; một luồng; không cấp
  *   phát động.
  * - Hỏng thế nào / phòng: cổng lỏng hơn ref sẽ cho kết quả ở chỗ ref báo

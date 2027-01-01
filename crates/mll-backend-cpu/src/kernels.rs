@@ -80,6 +80,16 @@ unsafe extern "C" {
         ws: *mut c_void,
         ws_bytes: usize,
     ) -> MllStatus;
+    // 1 khi `out` của một lời gọi mll_matmul_avx2* vừa trả MLL_OK có NaN, ngược lại 0.
+    pub fn mll_matmul_avx2_has_nan(out: *const MllTensor) -> i32;
+    // Bật FTZ/DAZ cho luồng gọi (`common/fp_mode.h`).
+    pub fn mll_fp_set_ftz_daz();
+    // Bằng `has_nan(out)`, nhưng quét A, B thay cho `out` khi việc đó rẻ hơn và đủ kết luận.
+    pub fn mll_matmul_avx2_needs_recheck(
+        out: *const MllTensor,
+        a: *const MllTensor,
+        b: *const MllTensor,
+    ) -> i32;
     // Affinity và topology: định nghĩa tại `common/affinity.c` (làn ref), không nằm
     // trong `fast/matmul.c`; chữ ký tại `ref/matmul.h`.
     pub fn mll_matmul_avx2_affinity_mask_bytes() -> usize;

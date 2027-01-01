@@ -4,7 +4,8 @@
  * contiguous được vectơ hoá: sum/mean f32/f64 dùng cộng cây trong dung sai
  * (f32 cộng ở double như ref); bf16/f16 sum/mean giữ cộng tuần tự ở double,
  * trùng bit với ref;
- * max float bảo toàn NaN (phát hiện theo khối rồi trả NaN đầu tiên) và dấu
+ * max float trả đúng NaN của ref (NaN đầu tiên từ phần tử thứ hai, không có thì
+ * phần tử đầu; phát hiện theo khối) và dấu
  * của 0 đầu tiên đạt cực đại; i64 sum/max và i32 max chính xác trên số
  * nguyên theo modulo/dấu. Đường không contiguous và i8/bool giữ scalar.
  */
@@ -312,8 +313,18 @@ static double red_hmax4_pd(__m256d v) {
 static double red_flat_f64(int32_t op, const double *x, int64_t numel) {
     int64_t i = 0;
     if (op == RED_MAX) {
-        __m256d vacc = _mm256_set1_pd(x[0]);
+        const double first = x[0];
+        __m256d vacc = _mm256_set1_pd(first);
         double acc;
+        /* Phần tử đầu là NaN: ref giữ nó tới khi gặp NaN kế tiếp. */
+        if (first != first) {
+            int64_t k;
+            for (k = 1; k < numel; ++k) {
+                const double val = x[k];
+                if (val != val) return val;
+            }
+            return first;
+        }
         for (; i + 4 <= numel; i += 4) {
             __m256d v = _mm256_loadu_pd(x + i);
             if (_mm256_movemask_pd(_mm256_cmp_pd(v, v, _CMP_UNORD_Q)) != 0) {
@@ -357,8 +368,18 @@ static double red_flat_f64(int32_t op, const double *x, int64_t numel) {
 static float red_flat_f32(int32_t op, const float *x, int64_t numel) {
     int64_t i = 0;
     if (op == RED_MAX) {
-        __m256 vacc = _mm256_set1_ps(x[0]);
+        const float first = x[0];
+        __m256 vacc = _mm256_set1_ps(first);
         float acc;
+        /* Phần tử đầu là NaN: ref giữ nó tới khi gặp NaN kế tiếp. */
+        if (first != first) {
+            int64_t k;
+            for (k = 1; k < numel; ++k) {
+                const float val = x[k];
+                if (val != val) return val;
+            }
+            return first;
+        }
         for (; i + 8 <= numel; i += 8) {
             __m256 v = _mm256_loadu_ps(x + i);
             if (_mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_UNORD_Q)) != 0) {
@@ -403,7 +424,17 @@ static float red_flat_bf16(int32_t op, const uint16_t *x, int64_t numel) {
     double total = 0.0;
     int64_t i;
     if (op == RED_MAX) {
-        __m256 vacc = _mm256_set1_ps(mll_bf16_to_f32(x[0]));
+        const float first = mll_bf16_to_f32(x[0]);
+        __m256 vacc = _mm256_set1_ps(first);
+        /* Phần tử đầu là NaN: ref giữ nó tới khi gặp NaN kế tiếp. */
+        if (first != first) {
+            int64_t k;
+            for (k = 1; k < numel; ++k) {
+                const float val = mll_bf16_to_f32(x[k]);
+                if (val != val) return val;
+            }
+            return first;
+        }
         for (i = 0; i + 8 <= numel; i += 8) {
             __m256 v = red_widen8_half(x + i, 1);
             if (_mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_UNORD_Q)) != 0) {
@@ -441,7 +472,17 @@ static float red_flat_f16(int32_t op, const uint16_t *x, int64_t numel) {
     double total = 0.0;
     int64_t i;
     if (op == RED_MAX) {
-        __m256 vacc = _mm256_set1_ps(mll_f16_to_f32(x[0]));
+        const float first = mll_f16_to_f32(x[0]);
+        __m256 vacc = _mm256_set1_ps(first);
+        /* Phần tử đầu là NaN: ref giữ nó tới khi gặp NaN kế tiếp. */
+        if (first != first) {
+            int64_t k;
+            for (k = 1; k < numel; ++k) {
+                const float val = mll_f16_to_f32(x[k]);
+                if (val != val) return val;
+            }
+            return first;
+        }
         for (i = 0; i + 8 <= numel; i += 8) {
             __m256 v = red_widen8_half(x + i, 0);
             if (_mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_UNORD_Q)) != 0) {

@@ -2126,6 +2126,13 @@ fn lower_sample(
     require_2d_f32(&logits_name, lt)?;
     let (rows, cols) = (lt.rows, lt.cols);
     let temperature = parse_scalar_alpha(&args[1], "sample temperature")?;
+    // Lúc chạy có DAZ: nhiệt độ f64 dưới chuẩn sẽ đọc là 0 và bị chối. Số chuẩn nhỏ
+    // nhất chọn cùng phần tử (đường nhiệt độ rất nhỏ của kernel).
+    let temperature = if temperature > 0.0 && temperature < f64::MIN_POSITIVE {
+        f64::MIN_POSITIVE
+    } else {
+        temperature
+    };
     let top_k = parse_int_arg(&args[2], "sample top_k")?;
     let seed = parse_sample_seed(&args[3])?;
     // `top_k = 1` là greedy: prepare hạ thành argmax (chỉ số phẳng toàn

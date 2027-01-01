@@ -24,6 +24,8 @@
  * axpy theo d dùng AVX2+FMA (8 làn, dot bốn bộ cộng) nên thứ tự cộng và làm
  * tròn khác ref: so theo dung sai, không so bit. NaN/inf lan như ref:
  * một s_j NaN làm m NaN và cả hàng NaN; s_j = +inf cho u = inf - inf = NaN.
+ * Gradient có phần tử không hữu hạn thì cả lời gọi chạy lại bằng ref, nên
+ * trùng bit với ref kể cả dấu và payload của NaN (xem fdb_finite).
  *
  * Không gọi BLAS (không cần chốt OpenBLAS), chỉ libm (expf); không cấp phát
  * động, không VLA, không biến toàn cục hay static ghi được; một luồng; không
@@ -519,6 +521,29 @@ static void fdb_add_into(float *y, const float *x, int64_t n) {
     }
 }
 
+/* 1 khi mọi phần tử hữu hạn. Gradient không hữu hạn thì kernel chạy lại bằng
+ * ref (vì sao không viết lại biểu thức cho khớp được: xem nan_scan.h). Phải
+ * chạy lại cả lời gọi, không riêng hàng i như chiều xuôi: mỗi ô grad_k, grad_v
+ * cộng dồn qua mọi hàng, nên NaN còn lại tùy cả phép cộng giữa các hàng. */
+static int fdb_finite(const float *x, int64_t n) {
+    /* Phần không dấu của mẫu bit: inf là 0x7F800000, NaN lớn hơn. */
+    const __m256i abs = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i vmax = _mm256_set1_epi32(0x7F7FFFFF);
+    __m256i m0 = _mm256_setzero_si256();
+    __m256i m1 = _mm256_setzero_si256();
+    int bad;
+    int64_t d = 0;
+    for (; d + 16 <= n; d += 16) {
+        __m256i x0 = _mm256_castps_si256(_mm256_loadu_ps(x + d));
+        __m256i x1 = _mm256_castps_si256(_mm256_loadu_ps(x + d + 8));
+        m0 = _mm256_max_epi32(m0, _mm256_and_si256(abs, x0));
+        m1 = _mm256_max_epi32(m1, _mm256_and_si256(abs, x1));
+    }
+    bad = _mm256_movemask_epi8(_mm256_cmpgt_epi32(_mm256_max_epi32(m0, m1), vmax)) != 0;
+    for (; d < n; ++d) bad |= !(fabsf(x[d]) <= FLT_MAX);
+    return !bad;
+}
+
 static void fdb_zero(float *y, int64_t n) {
     int64_t d;
     for (d = 0; d < n; ++d) y[d] = 0.0f;
@@ -628,8 +653,9 @@ typedef struct {
  * đi qua bộ nhớ đệm một lần cho cả khối. Thứ tự cộng vào từng phần tử như khi
  * n = 1: theo j tăng trong một hàng, theo hàng tăng ở acc_k[j] và acc_v[j].
  * n > 1 đòi các hàng của k và của v rời nhau (xem fdb_block_rows).
+ * Trả 0 khi grad_q của một hàng không hữu hạn.
  */
-static void fdb_block(const fdb_slice *c, int64_t ii, int64_t n) {
+static int fdb_block(const fdb_slice *c, int64_t ii, int64_t n) {
     const int64_t D = c->D;
     const float *qs[FDB_ROWS];
     const float *gos[FDB_ROWS];
@@ -738,8 +764,11 @@ static void fdb_block(const fdb_slice *c, int64_t ii, int64_t n) {
         }
     }
     for (r = 0; r < n; ++r) {
-        fdb_add_into(c->gqa + (ii + r) * c->sgq0, cache[r] + c->s_floats, D);
+        float *gqi = c->gqa + (ii + r) * c->sgq0;
+        fdb_add_into(gqi, cache[r] + c->s_floats, D);
+        if (!fdb_finite(gqi, D)) return 0;
     }
+    return 1;
 }
 
 /* Số hàng gom được trong ws_bytes (phần ws thân vector được ghi, *usable của
@@ -832,8 +861,10 @@ static void fdb_scatter(const mll_tensor *out, const mll_tensor *src, const floa
     }
 }
 
-/* Bước 13 của ref cho f32 trên thân vector; chỉ gọi sau fdb_gate = 1. */
-static void fdb_run(const fdb_plan *p, const mll_tensor **t, int32_t is_causal, void *ws,
+/* Bước 13 của ref cho f32 trên thân vector; chỉ gọi sau fdb_gate = 1. Trả 0
+ * khi có gradient không hữu hạn: ws và ba gradient đang dở, caller phải chạy
+ * lại bằng ref (ref ghi mới toàn bộ). Đầu vào không bị chạm. */
+static int fdb_run(const fdb_plan *p, const mll_tensor **t, int32_t is_causal, void *ws,
                     size_t ws_bytes) {
     const mll_tensor *gq = t[0];
     const mll_tensor *gk = t[1];
@@ -888,7 +919,7 @@ static void fdb_run(const fdb_plan *p, const mll_tensor **t, int32_t is_causal, 
         c.akb = acc_k + ko;
         c.avb = acc_v + vo;
         for (ii = 0; ii < p->L; ii += rows) {
-            fdb_block(&c, ii, p->L - ii < rows ? p->L - ii : rows);
+            if (!fdb_block(&c, ii, p->L - ii < rows ? p->L - ii : rows)) return 0;
         }
         d = p->batch_ndim - 1;
         while (d >= 0) {
@@ -910,8 +941,10 @@ static void fdb_run(const fdb_plan *p, const mll_tensor **t, int32_t is_causal, 
             --d;
         }
     }
+    if (!fdb_finite(acc_k, p->span_k) || !fdb_finite(acc_v, p->span_v)) return 0;
     fdb_scatter(gk, kk, acc_k);
     fdb_scatter(gv, vv, acc_v);
+    return 1;
 }
 
 /* ---- Hàm công khai ---- */
@@ -966,12 +999,12 @@ MLL_API mll_status mll_dense_attention_backward_avx2(const mll_tensor *grad_q,
             t[i] = NULL;
         }
     }
-    if (!fdb_gate(t, scale, ws, ws_bytes, &p, &usable)) {
+    if (!fdb_gate(t, scale, ws, ws_bytes, &p, &usable) || !fdb_run(&p, t, is_causal, ws, usable)) {
         /* Ngoài phạm vi thân vector hoặc mô tả lỗi: ref quyết định mã và
-         * byte ghi, trên đúng các bản chụp mà cổng đã xem. */
+         * byte ghi, trên đúng các bản chụp mà cổng đã xem. Gradient không hữu
+         * hạn: ref tính lại từ đầu trong cùng ws (cổng đã đòi đủ need của ref). */
         return mll_dense_attention_backward(t[0], t[1], t[2], t[3], t[4], t[5], t[6], scale,
                                             is_causal, ws, ws_bytes);
     }
-    fdb_run(&p, t, is_causal, ws, usable);
     return MLL_OK;
 }

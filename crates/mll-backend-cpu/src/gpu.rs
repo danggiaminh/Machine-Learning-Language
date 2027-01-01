@@ -36,6 +36,10 @@ pub struct GpuDevice {
     pub device_id: u32,
     pub api_version: u32,
     pub driver_version: u32,
+    /// Trần byte của buffer chứa cả ba ma trận: min của `maxBufferSize` và
+    /// `maxMemoryAllocationSize`, `u64::MAX` khi driver không cho biết. Matmul cần hơn mức này
+    /// chạy trên CPU.
+    pub max_buffer_bytes: u64,
 }
 
 impl GpuDevice {
@@ -167,6 +171,7 @@ mod vulkan {
             vendor_id: 0,
             device_id: 0,
             device_name: [0; 256],
+            max_buffer_bytes: 0,
         };
         let mut err = MllVkError::default();
         // SAFETY: ctx có ít nhất `bytes` byte, căn 8; info, err là biến cục bộ ghi được.
@@ -189,6 +194,7 @@ mod vulkan {
                 device_id: info.device_id,
                 api_version: info.api_version,
                 driver_version: info.driver_version,
+                max_buffer_bytes: info.max_buffer_bytes,
             },
             ctx: Mutex::new(ctx),
         })

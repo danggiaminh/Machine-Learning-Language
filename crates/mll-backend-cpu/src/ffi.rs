@@ -82,4 +82,6 @@ pub struct MllVkInfo {
     pub device_id: u32,
     /// Chuỗi C kết thúc bằng 0.
     pub device_name: [u8; 256],
+    /// Trần byte của buffer chung; `u64::MAX` khi driver không cho biết.
+    pub max_buffer_bytes: u64,
 }

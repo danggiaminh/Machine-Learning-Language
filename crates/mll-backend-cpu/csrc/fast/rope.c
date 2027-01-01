@@ -3,8 +3,11 @@
  * kiểm và mã lỗi (thân kiểm chép nguyên văn). Chỉ hàng unit-stride được
  * vectơ hoá theo cặp nửa-đầu; mul/sub/add tách riêng, không FMA, nên vẫn
  * bit-identical với ref trên mọi dtype đã vectơ hoá. Hàng strided giữ scalar.
+ * Đầu ra có NaN thì cả lời gọi chạy lại bằng mll_rope để trùng cả bit của NaN
+ * (nan_scan.h).
  */
 #include "ref/rope.h"
+#include "fast/nan_scan.h"
 
 #include <float.h>
 
@@ -382,10 +385,11 @@ static void rope_row(int32_t dtype, const rope_iter *it, void *od, const void *x
 
 /*
  * Duyệt các hàng theo thứ tự hàng (chỉ số chiều ngoài cuối tăng nhanh nhất); nd = 0 là đúng một
- * hàng. Offset luôn nằm trong khoảng đã kiểm ở bước 7.
+ * hàng. Offset luôn nằm trong khoảng đã kiểm ở bước 7. Trả 1 và dừng ngay khi hàng vừa ghi có NaN.
  */
-static void rope_run(int32_t dtype, const rope_iter *it, void *od, const void *xd,
-                     const void *cd, const void *sd) {
+static int rope_run(int32_t dtype, const rope_iter *it, void *od, const void *xd,
+                    const void *cd, const void *sd) {
+    const size_t e = mll_dtype_size(dtype);
     int64_t idx[MLL_MAX_DIMS];
     int64_t oo = 0;
     int64_t ox = 0;
@@ -398,6 +402,10 @@ static void rope_run(int32_t dtype, const rope_iter *it, void *od, const void *x
     }
     for (;;) {
         rope_row(dtype, it, od, xd, cd, sd, oo, ox, oc, os);
+        if (mll_row_has_nan(dtype, (const unsigned char *)od + (size_t)oo * e, 2 * it->h,
+                            it->iso)) {
+            return 1;
+        }
         d = it->nd - 1;
         while (d >= 0) {
             if (idx[d] + 1 < it->shape[d]) {
@@ -416,7 +424,7 @@ static void rope_run(int32_t dtype, const rope_iter *it, void *od, const void *x
             --d;
         }
         if (d < 0) {
-            break;
+            return 0;
         }
     }
 }
@@ -757,7 +765,9 @@ static mll_status rope_exec(const mll_tensor *out, const mll_tensor *x, const ml
         return st;
     }
     /* 12: từ đây chỉ ghi, không còn đường trả lỗi. */
-    rope_run(x->dtype, &it, out->data, x->data, tc->data, ts->data);
+    if (rope_run(x->dtype, &it, out->data, x->data, tc->data, ts->data)) {
+        return mll_rope(out, x, tc, ts, NULL, 0);
+    }
     return MLL_OK;
 }
 

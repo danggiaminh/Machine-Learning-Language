@@ -14,6 +14,8 @@
  * mll_vk_matmul: out = a @ b. Kiểm tham số đúng như mll_matmul (mll_matmul_check_2d_f32_internal),
  * trả đúng mã lỗi của nó, không ghi out trên đường lỗi. MLL_E_UNSUPPORTED (err->stage = 0): ca
  * GPU không nhận (không phải f32 2 chiều, chiều 0, hay vượt giới hạn thiết bị); bên gọi chạy CPU.
+ * Giới hạn gồm maxStorageBufferRange cho từng ma trận, và maxBufferSize, maxMemoryAllocationSize,
+ * cỡ heap cho buffer chung của cả ba; vượt thì chưa byte nào được chép sang buffer.
  * Đầu vào được chép sang buffer host-visible (trên GPU tích hợp đó cũng là bộ nhớ thiết bị), shader
  * chạy, kết quả chép về out; GPU không đọc, ghi arena. Một lần submit không quá max_work phép
  * nhân-cộng (chia theo K rồi theo hàng, ít nhất 12 hàng x 32 phần tử K), để driver không coi là
@@ -52,6 +54,9 @@ typedef struct mll_vk_info {
     uint32_t vendor_id;
     uint32_t device_id;
     char device_name[256];
+    /* Trần byte của buffer chung: min(maxBufferSize, maxMemoryAllocationSize); UINT64_MAX khi driver
+     * không cho biết. */
+    uint64_t max_buffer_bytes;
 } mll_vk_info;
 
 MLL_API size_t mll_vk_ctx_size(void);

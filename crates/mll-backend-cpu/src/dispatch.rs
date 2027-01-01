@@ -807,9 +807,13 @@ pub unsafe fn dispatch_matmul_gpu_checked(
 
 /// Matmul đường fast tự viết (AVX2), đối tác của [`dispatch_matmul_checked`]:
 /// cùng kiểm descriptor/workspace như mẫu, chỉ thay cặp symbol
-/// `*_workspace`/kernel sang đường fast. Không cổng BLAS vì đường tự viết
-/// không dùng cblas (khác mẫu gốc vốn gọi cblas); việc chọn đường theo
-/// cpuid ở runtime khởi động không nằm ở đây.
+/// `*_workspace`/kernel sang đường fast. Không cổng BLAS ở đầu hàm vì đường tự viết
+/// không dùng cblas; việc chọn đường theo cpuid ở runtime khởi động không nằm ở đây.
+///
+/// Kết quả có NaN thì tính lại cả lời gọi bằng [`dispatch_matmul_checked`] (có cổng BLAS), để NaN
+/// trùng bit với lane ref: nhiều NaN gặp nhau thì NaN nào còn lại tùy thứ tự cộng, mà thứ tự đó của
+/// OpenBLAS đổi theo vị trí ô trong khối nên không chép lại được ở đây. Kernel đã nhận lời gọi nên
+/// `out` không giao `a`, `b`, và đầu vào còn nguyên.
 /// # Safety
 /// - Mọi descriptor và `ws` phải trỏ bộ nhớ hợp lệ suốt lời gọi; khoảng byte `[lo, hi)`
 ///   của mỗi tensor phải nằm trong buffer thật, hợp lệ theo shape/stride/dtype và căn
@@ -842,16 +846,38 @@ pub unsafe fn dispatch_matmul_fast_checked(
     // SAFETY (mọi khối unsafe của hàm): descriptor đã qua `check_descriptors_outside`;
     // `exec` (nếu có) là ctx đã init của `matmul_avx2_executor`; `*_workspace` chỉ đọc
     // descriptor; kernel nhận ws đã qua `workspace_ptr_and_needed`; data theo `# Safety`.
-    let needed = match exec {
-        Some(exec) => unsafe { kernels::mll_matmul_avx2_ctx_workspace(exec, out, a, b) },
-        None => unsafe { kernels::mll_matmul_avx2_workspace(out, a, b) },
-    };
+    let needed = unsafe { fast_matmul_workspace(exec, out, a, b) };
     let (ws_ptr, ws_len) = workspace_ptr_and_needed(needed, ws, ws_bytes)?;
     let status = match exec {
         Some(exec) => unsafe { kernels::mll_matmul_avx2_ctx(exec, out, a, b, ws_ptr, ws_len) },
         None => unsafe { kernels::mll_matmul_avx2(out, a, b, ws_ptr, ws_len) },
     };
+    if status == crate::ffi::MLL_OK
+        && unsafe { kernels::mll_matmul_avx2_needs_recheck(out, a, b) } != 0
+    {
+        return unsafe { dispatch_matmul_checked(out, a, b, forbidden, ws, ws_bytes) };
+    }
     map_status(status)
+}
+
+/// Workspace của [`dispatch_matmul_fast_checked`]: đủ cho kernel fast, và cho kernel ref khi phải
+/// tính lại vì NaN (ref cần 0 byte với f32/f64; với bf16/f16 cần chỗ cho a, b, out ở f32).
+/// # Safety
+/// `exec` (nếu có) là ctx đã init của [`matmul_avx2_executor`]. Chỉ đọc descriptor, không đọc data.
+unsafe fn fast_matmul_workspace(
+    exec: Option<*mut c_void>,
+    out: &MllTensor,
+    a: &MllTensor,
+    b: &MllTensor,
+) -> usize {
+    // SAFETY: điều kiện của hàm này.
+    unsafe {
+        let fast = match exec {
+            Some(exec) => kernels::mll_matmul_avx2_ctx_workspace(exec, out, a, b),
+            None => kernels::mll_matmul_avx2_workspace(out, a, b),
+        };
+        fast.max(kernels::mll_matmul_workspace(out, a, b))
+    }
 }
 
 /// Đích autocast đang hoạt động cho một lời gọi matmul, hay `None` khi
@@ -6152,12 +6178,7 @@ unsafe fn scratch_floor_matmul(
                     // có executor thì workspace theo số luồng của ctx
                     // (lớn hơn bản đơn luồng), không thì bản không ctx.
                     ensure_matmul_avx2_executor_once();
-                    match matmul_avx2_executor() {
-                        Some(exec) => {
-                            kernels::mll_matmul_avx2_ctx_workspace(exec, &out_for_query, &a, &b)
-                        }
-                        None => kernels::mll_matmul_avx2_workspace(&out_for_query, &a, &b),
-                    }
+                    fast_matmul_workspace(matmul_avx2_executor(), &out_for_query, &a, &b)
                 }
             }
         };

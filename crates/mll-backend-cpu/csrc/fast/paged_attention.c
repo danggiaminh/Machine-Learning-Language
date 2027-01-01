@@ -238,6 +238,18 @@ static void fp_values(const float *e, const float *v, int64_t step, int64_t ns, 
     }
 }
 
+/* 1 khi cả n phần tử hữu hạn. Xét cả inf: có một giá trị u mà expf(u) = 0 còn fp_exp8(u) > 0, nên
+ * V = inf cho NaN ở ref và inf ở đây. */
+static int fp_finite(const float *a, int64_t n) {
+    int32_t bad = 0;
+    int64_t d;
+
+    for (d = 0; d < n; ++d) {
+        bad |= !(fabsf(a[d]) <= FLT_MAX);
+    }
+    return bad == 0;
+}
+
 /* Một (token i, đầu h): công thức 0-5 của paged_attention.h. */
 static int fp_head_f32(const pa_ctx *c, int64_t i, int64_t h, int64_t seq, int64_t len,
                        int64_t nb, float sc) {
@@ -285,6 +297,11 @@ static int fp_head_f32(const pa_ctx *c, int64_t i, int64_t h, int64_t seq, int64
                       len - j < c->n_slot ? len - j : c->n_slot,
                       dim - d < FP_COLS ? dim - d : FP_COLS, a + d);
         }
+    }
+    /* fp_values cộng các khóa theo bốn tổng riêng, nên nhiều NaN cùng cột thì NaN còn lại khác ref (xem
+     * nan_scan.h): để ref tính lại. out chưa ghi, thân ref ghi lại từ đầu s và a. */
+    if (!fp_finite(a, dim)) {
+        return mll_pa_head_f32(c, i, h, seq, len, nb, sc);
     }
     for (d = 0; d < dim; ++d) {
         out[d] = a[d] / z;

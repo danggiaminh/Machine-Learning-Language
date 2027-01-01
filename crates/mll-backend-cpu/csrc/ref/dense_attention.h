@@ -181,29 +181,29 @@ MLL_API mll_status mll_dense_attention(const mll_tensor *out, const mll_tensor *
  *   expf/exp scalar của libm (không vector hoá).
  * - Thứ tự cộng khác ref (GEMM của OpenBLAS cộng theo thứ tự của nó,
  *   rescale online nhân acc theo từng khối) nên kết quả so theo dung sai
- *   thay vì so bit như ref. Các hàng rơi về scalar dự phòng
- *   (dưới) vẫn bit-identical với ref trên hàng đó.
+ *   thay vì so bit như ref. Hàng có NaN hay inf ở q, k, v được nhìn (hoặc
+ *   ra NaN) do chính ref tính lại (dưới) nên trùng bit với ref, kể cả
+ *   dấu và payload của NaN.
  * - Cắt khối causal: khối khóa thỏa kb + kn <= qb là full; kb >= qb + Lb
  *   thì dừng toàn khối Q (không đọc K/V của khối đó); khối chồng chéo
  *   (gồm khối chéo) không qua GEMM mà cập nhật scalar từng hàng với
  *   khóa bị mask bị loại khỏi khoảng duyệt — tương đương đặt -inf cho ô
  *   bị mask trước rowmax vì mọi phép tính của ô đó bị bỏ qua.
- * - Đường scalar dự phòng dùng đúng thân scalar của ref (chép nguyên văn,
- *   đổi tiền tố) ở mức khối/hàng, không bao giờ đổi mã trạng thái so
- *   với ref: (a) bf16/f16 chạy trọn thân scalar như ref (load
- *   nâng f32 như da_load); (b) khối chồng chéo causal cần mask từng
- *   phần tử và khối mép/qn-kn nhỏ hơn cỡ khối tính điểm scalar từng
- *   hàng như thân scalar của ref; (c) layout lát ngoài tập cblas mà mll_matmul nhận
+ * - Đường dự phòng ở mức khối/hàng không bao giờ đổi mã trạng thái so
+ *   với ref: (a) bf16/f16 chạy từng hàng như ref (load nâng f32 như
+ *   da_load), hàng ra NaN thì gọi mll_dense_attention cho hàng đó;
+ *   (b) khối chồng chéo causal cần mask từng phần tử và khối mép/qn-kn
+ *   nhỏ hơn cỡ khối tính điểm scalar từng hàng như thân scalar của ref; (c) layout lát ngoài tập cblas mà mll_matmul nhận
  *   (stride lát không thuộc hàng-chính/cột-chính, hoặc ld/M/N/K vượt
  *   int 32 bit của cblas) thì toàn lát đi scalar; (d) hàng có score NaN
- *   hay -inf ở khóa được nhìn: online softmax không mô phỏng đúng trường hợp
- *   này nên cả hàng được tính lại trọn bằng thân scalar và ghi đè toàn bộ
- *   hàng out (acc trong ws của hàng bị bỏ; out[row] bị ghi đè trọn bởi
- *   thân scalar kể cả khi phát hiện ở khối KV muộn).
+ *   hay -inf ở khóa được nhìn, hoặc acc không hữu hạn (V có NaN hay inf):
+ *   online softmax không mô phỏng đúng trường hợp này nên cả hàng do
+ *   mll_dense_attention tính, trên descriptor 1 x D của hàng đó (acc
+ *   trong ws bị bỏ kể cả khi phát hiện ở khối KV muộn).
  * - Biên online softmax: m[i] đang -inf (chưa có khóa nào) thì bỏ corr vì
- *   acc/l còn là 0. Khóa có score -inf đưa hàng về thân scalar như (d), để
- *   trọng số 0 nhân V inf hay NaN cho NaN như ref. Hàng mà mọi khóa được nhìn đều -inf (S > 0) vẫn cho ra
- *   NaN cả hàng như ref (acc = 0, l = 0, chia 0/0 ở lượt cuối).
+ *   acc/l còn là 0. Khóa có score -inf đưa hàng về ref như (d), để
+ *   trọng số 0 nhân V inf hay NaN cho NaN như ref. Hàng mà mọi khóa được
+ *   nhìn đều -inf (S > 0) vẫn cho ra NaN cả hàng, do ref tính.
  * - Workspace: mll_dense_attention_avx2_workspace trả
  *     need = align64(Lblk*Sblk*acc + Lblk*D*acc + Lblk*D*acc + 2*Lblk*acc)
  *   với Lblk = min(64, L), Sblk = min(64, S), acc = sizeof kiểu tính của

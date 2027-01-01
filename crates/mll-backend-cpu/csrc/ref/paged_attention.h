@@ -229,7 +229,8 @@
  * Đường nhanh (mll_paged_attention_avx2, fast/paged_attention.c): cùng chữ ký, thứ tự kiểm, mã
  *   lỗi và ws (dùng chung mll_paged_attention_workspace). f32 có q, K, V, out liền theo D tính bằng
  *   AVX2/FMA: thứ tự cộng khác và exp là đa thức, nên so với ref theo dung sai, không so bit. Hàng có
- *   max điểm không hữu hạn (NaN, ±inf) và mọi dtype hay stride khác chạy đúng thân của ref. e_j có
+ *   max điểm hoặc a_d không hữu hạn (NaN, ±inf) và mọi dtype hay stride khác chạy đúng thân của ref,
+ *   nên trùng bit kể cả NaN. e_j có
  *   u_j trong [-103,97; -87,34) lấy bằng exp(-87,34) (khoảng 1.2e-38) thay cho số subnormal.
  *
  * Luồng, cấp phát: một luồng; không cấp phát động, không VLA, không biến toàn cục hay

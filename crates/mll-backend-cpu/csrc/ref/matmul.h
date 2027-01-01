@@ -343,8 +343,8 @@ mll_status mll_matmul_check_2d_f32_internal(const mll_tensor *out, const mll_ten
  * khi có tích inf nhân 0, hoặc khi tổng gặp cả +inf và -inf — hình dạng như ref, kể cả
  * 0*Inf vẫn NaN qua FMA. Độ lệch có chủ đích của đường nhanh: FMA tường minh giữ tích
  * chưa làm tròn, thứ tự cộng theo K tăng dần (mode dot: hai accumulator rồi cây cộng
- * ngang), và payload NaN bf16 khi packing bằng dịch bit có thể khác payload của helper
- * scalar ở ref (vẫn NaN).
+ * ngang), và dấu, payload của NaN có thể khác ref; dispatcher tính lại bằng mll_matmul khi out
+ * có NaN (mll_matmul_avx2_needs_recheck).
  * Thứ tự tính khi tràn của đường nhanh, mode theo luật chọn
  * ở trên: dot theo đúng thứ tự của mode dot; ngoài dot, f32/bf16/f16 theo cột — cột thuộc
  * phần bội 8 của tile NC=64 (vec) tính FMA một lần làm tròn trên acc khởi tạo +0, cộng dồn
@@ -427,6 +427,23 @@ MLL_API size_t mll_matmul_avx2_workspace(const mll_tensor *out, const mll_tensor
 
 MLL_API mll_status mll_matmul_avx2(const mll_tensor *out, const mll_tensor *a, const mll_tensor *b,
                                    void *ws, size_t ws_bytes);
+
+/*
+ * 1 khi out có NaN, ngược lại 0. Chỉ gọi với out của một lời gọi mll_matmul_avx2 hoặc
+ * mll_matmul_avx2_ctx vừa trả MLL_OK (khoảng byte đã được kiểm ở đó). Dispatcher dùng để biết khi nào
+ * phải tính lại bằng mll_matmul cho NaN trùng bit với đường ref; kernel fast không tự gọi mll_matmul
+ * vì mọi lời gọi OpenBLAS phải nằm dưới chốt của dispatcher.
+ */
+MLL_API int mll_matmul_avx2_has_nan(const mll_tensor *out);
+
+/*
+ * Cùng giá trị với mll_matmul_avx2_has_nan(out) sau một lời gọi mll_matmul_avx2* trả MLL_OK với a, b
+ * đó. Khi a và b cộng lại không quá nửa số phần tử của out (K nhỏ) và dtype họ f32, hàm quét a, b
+ * trước: mọi phần tử hữu hạn và K * max|a| * max|b| dưới ngưỡng tràn thì out không thể có NaN, trả 0
+ * mà không đọc out. Ngược lại quét out như has_nan.
+ */
+MLL_API int mll_matmul_avx2_needs_recheck(const mll_tensor *out, const mll_tensor *a,
+                                          const mll_tensor *b);
 
 /*
  * Đa luồng đường nhanh theo ctx do caller cấp, định nghĩa ở

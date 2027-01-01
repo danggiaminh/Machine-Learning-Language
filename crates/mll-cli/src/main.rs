@@ -1912,6 +1912,10 @@ fn run_program(
     // Init backend: đúng một lần, trên luồng chính,
     // sau biên dịch và trước mọi cấp phát của session. `check_ready`
     // không tự init nên driver gọi tường minh ở đây.
+    // FTZ/DAZ cho phần chạy: đặt sau biên dịch (hằng số dưới chuẩn vẫn đọc đúng) và
+    // trước khi tạo luồng nào, để pool, luồng OpenBLAS và luồng matmul thừa hưởng.
+    // SAFETY: hàm C chỉ đổi hai bit FTZ, DAZ trong MXCSR của luồng này.
+    unsafe { mll_backend_cpu::kernels::mll_fp_set_ftz_daz() };
     let mut warmup = WarmupBuffer::new();
     if let Err(e) = blas_init::init(&mut warmup) {
         return Err(DriverFailure::new(
@@ -1969,8 +1973,13 @@ fn run_program(
         mll_core::plan::CPU_FIXED_OVERHEAD_BYTES
             .saturating_mul(blas_init::openblas_regions().max(1))
             // Bộ nhớ thiết bị của matmul lớn nhất lên GPU (0 ngoài lane gpu); GPU
-            // tích hợp lấy nó từ RAM hệ thống.
-            .saturating_add(prepared.gpu_device_bytes),
+            // tích hợp lấy nó từ RAM hệ thống. Matmul vượt trần buffer của thiết bị chạy
+            // trên CPU nên không tính quá trần đó.
+            .saturating_add(
+                prepared
+                    .gpu_device_bytes
+                    .min(gpu_device.map_or(0, |d| d.max_buffer_bytes)),
+            ),
         || {
             reserved_arena = arena::AlignedArena::zeroed(arena_len, arena_align);
             Ok(())
@@ -2010,7 +2019,7 @@ fn run_program(
     )?;
     if let Some(device) = gpu_device {
         note(&format!(
-            "gpu: {} matmul call(s) on {} (driver {}); other matmuls (small, thin, non-f32, backward) ran on the CPU",
+            "gpu: {} matmul call(s) on {} (driver {}); other matmuls (small, thin, over a device limit, non-f32, backward) ran on the CPU",
             mll_backend_cpu::gpu::matmul_calls(),
             device.name,
             device.driver()

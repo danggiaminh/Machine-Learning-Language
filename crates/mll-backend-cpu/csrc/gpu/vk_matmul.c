@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "common/fp_mode.h"
 #include "ref/matmul.h"
 #include "gpu/shaders/matmul_ftz_spv.h"
 #include "gpu/shaders/matmul_spv.h"
@@ -60,11 +61,15 @@ typedef struct vkm_ctx {
     uint64_t memory;
     unsigned char *mapped;
     uint64_t capacity;
+    /* Trần byte của một VkBuffer và của một lần cấp phát (vkm_query_properties); UINT64_MAX khi
+     * không biết. max_buffer không lớn hơn max_alloc. */
+    uint64_t max_buffer;
+    uint64_t max_alloc;
     uint32_t queue_family;
     uint32_t max_storage_range;
     uint32_t max_groups_x;
     uint32_t max_groups_y;
-    /* 1: pipeline dùng bản SPIR-V giữ số dưới chuẩn (vkm_denorm_preserve). */
+    /* 1: pipeline dùng bản SPIR-V giữ số dưới chuẩn (vkm_query_properties). */
     int32_t denorm_preserve;
     int32_t broken;
     mll_VkPhysicalDeviceMemoryProperties memory_props;
@@ -197,37 +202,68 @@ static mll_status vkm_pick_device(vkm_ctx *c, mll_vk_info *info, mll_vk_error *e
     return MLL_OK;
 }
 
-/* 1 khi thiết bị đã chọn giữ được số dưới chuẩn f32: có VK_KHR_shader_float_controls và
- * shaderDenormPreserveFloat32. Instance phải bật VK_KHR_get_physical_device_properties2. */
-static int vkm_denorm_preserve(const vkm_ctx *c) {
+static int vkm_has_extension(const mll_VkExtensionProperties *extensions, uint32_t count,
+                             const char *name) {
+    for (uint32_t i = 0; i < count && i < VKM_MAX_EXTENSIONS; i++) {
+        if (strcmp(extensions[i].extensionName, name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Hỏi ba tính chất của thiết bị đã chọn, mỗi cái chỉ khi thiết bị có extension của nó:
+ * - denorm_preserve: giữ được số dưới chuẩn f32 (VK_KHR_shader_float_controls);
+ * - max_buffer: min của maxBufferSize (VK_KHR_maintenance4) và maxMemoryAllocationSize
+ *   (VK_KHR_maintenance3), vì mỗi buffer nằm trọn trong một lần cấp phát. Trị 0 là driver không điền.
+ * Instance phải bật VK_KHR_get_physical_device_properties2. Không hỏi được thì giữ trị đang có.
+ */
+static void vkm_query_properties(vkm_ctx *c) {
     mll_VkExtensionProperties extensions[VKM_MAX_EXTENSIONS];
     mll_VkPhysicalDeviceFloatControlsProperties floats = {0};
+    mll_VkPhysicalDeviceMaintenance3Properties alloc = {0};
+    mll_VkPhysicalDeviceMaintenance4Properties buffer = {0};
     mll_VkPhysicalDeviceProperties2 props = {0};
     mll_PFN_vkGetPhysicalDeviceProperties2KHR query;
     uint32_t count = VKM_MAX_EXTENSIONS;
-    uint32_t i = 0;
     int32_t r = vkEnumerateDeviceExtensionProperties(c->physical, NULL, &count, extensions);
 
     if (r != MLL_VK_SUCCESS && r != MLL_VK_INCOMPLETE) {
-        return 0;
-    }
-    while (i < count && i < VKM_MAX_EXTENSIONS &&
-           strcmp(extensions[i].extensionName, "VK_KHR_shader_float_controls") != 0) {
-        i++;
-    }
-    if (i >= count || i >= VKM_MAX_EXTENSIONS) {
-        return 0;
+        return;
     }
     query = (mll_PFN_vkGetPhysicalDeviceProperties2KHR)vkGetInstanceProcAddr(
         c->instance, "vkGetPhysicalDeviceProperties2KHR");
     if (query == NULL) {
-        return 0;
+        return;
     }
-    floats.sType = MLL_VK_ST_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
     props.sType = MLL_VK_ST_PHYSICAL_DEVICE_PROPERTIES_2;
-    props.pNext = &floats;
+    if (vkm_has_extension(extensions, count, "VK_KHR_shader_float_controls")) {
+        floats.sType = MLL_VK_ST_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+        floats.pNext = props.pNext;
+        props.pNext = &floats;
+    }
+    if (vkm_has_extension(extensions, count, "VK_KHR_maintenance3")) {
+        alloc.sType = MLL_VK_ST_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+        alloc.pNext = props.pNext;
+        props.pNext = &alloc;
+    }
+    if (vkm_has_extension(extensions, count, "VK_KHR_maintenance4")) {
+        buffer.sType = MLL_VK_ST_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+        buffer.pNext = props.pNext;
+        props.pNext = &buffer;
+    }
     query(c->physical, &props);
-    return floats.shaderDenormPreserveFloat32 != 0u;
+    /* CPU đang đọc số dưới chuẩn là 0 (DAZ) thì shader cũng không giữ chúng. */
+    c->denorm_preserve =
+        floats.shaderDenormPreserveFloat32 != 0u && !mll_fp_daz_enabled();
+    if (alloc.maxMemoryAllocationSize != 0u) {
+        c->max_alloc = alloc.maxMemoryAllocationSize;
+        c->max_buffer = c->max_alloc;
+    }
+    if (buffer.maxBufferSize != 0u && buffer.maxBufferSize < c->max_buffer) {
+        c->max_buffer = buffer.maxBufferSize;
+    }
 }
 
 static mll_status vkm_create_pipeline(vkm_ctx *c, mll_vk_error *err) {
@@ -381,7 +417,12 @@ static mll_status vkm_init(vkm_ctx *c, mll_vk_info *info, mll_vk_error *err) {
     device.sType = MLL_VK_ST_DEVICE_CREATE_INFO;
     device.queueCreateInfoCount = 1;
     device.pQueueCreateInfos = &queue;
-    c->denorm_preserve = instance.enabledExtensionCount != 0u && vkm_denorm_preserve(c);
+    c->max_buffer = UINT64_MAX;
+    c->max_alloc = UINT64_MAX;
+    if (instance.enabledExtensionCount != 0u) {
+        vkm_query_properties(c);
+    }
+    info->max_buffer_bytes = c->max_buffer;
     device.enabledExtensionCount = c->denorm_preserve != 0 ? 1u : 0u;
     device.ppEnabledExtensionNames = &float_controls;
     r = vkCreateDevice(c->physical, &device, NULL, &c->device);
@@ -444,19 +485,29 @@ static int vkm_memory_type(const vkm_ctx *c, uint32_t bits, uint32_t *index) {
     return best >= 0;
 }
 
-/* Buffer host-visible ít nhất `need` byte, ánh xạ sẵn; lớn dần, giữ cho lời gọi sau. */
+/*
+ * Buffer host-visible ít nhất `need` byte, ánh xạ sẵn; lớn dần, giữ cho lời gọi sau. `need` vượt
+ * trần của buffer, của một lần cấp phát hay của heap: MLL_E_UNSUPPORTED, chưa cấp phát gì.
+ */
 static mll_status vkm_reserve(vkm_ctx *c, uint64_t need, mll_vk_error *err) {
     mll_VkBufferCreateInfo buffer = {0};
     mll_VkMemoryRequirements reqs = {0};
     mll_VkMemoryAllocateInfo alloc = {0};
     void *mapped = NULL;
+    uint64_t heap;
     uint64_t size;
     int32_t r;
 
     if (need <= c->capacity) {
         return MLL_OK;
     }
+    if (need > c->max_buffer) {
+        return MLL_E_UNSUPPORTED;
+    }
     size = (need + VKM_GROW - 1u) / VKM_GROW * VKM_GROW;
+    if (size > c->max_buffer) {
+        size = c->max_buffer;
+    }
     vkm_release_buffer(c);
     err->bytes = size;
     buffer.sType = MLL_VK_ST_BUFFER_CREATE_INFO;
@@ -474,6 +525,15 @@ static mll_status vkm_reserve(vkm_ctx *c, uint64_t need, mll_vk_error *err) {
     if (!vkm_memory_type(c, reqs.memoryTypeBits, &alloc.memoryTypeIndex)) {
         vkm_release_buffer(c);
         return vkm_fail(err, MLL_VK_STAGE_MEMORY, MLL_VK_SUCCESS);
+    }
+    /* reqs.size có thể lớn hơn size vì căn lề. */
+    heap = c->memory_props
+               .memoryHeaps[c->memory_props.memoryTypes[alloc.memoryTypeIndex].heapIndex]
+               .size;
+    if (reqs.size > heap || reqs.size > c->max_alloc) {
+        vkm_release_buffer(c);
+        err->bytes = 0;
+        return MLL_E_UNSUPPORTED;
     }
     r = vkAllocateMemory(c->device, &alloc, NULL, &c->memory);
     if (r != MLL_VK_SUCCESS) {
