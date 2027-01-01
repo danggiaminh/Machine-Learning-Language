@@ -6,6 +6,9 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use mll_core::checkpoint::{CheckpointTensor, write_checkpoint};
+use mll_core::dtype::DType;
+
 struct CaseDir(PathBuf);
 
 impl CaseDir {
@@ -120,6 +123,49 @@ fn gpu_runs_a_large_matmul() {
         "matmul phải chạy trên GPU: {}",
         o.stderr
     );
+}
+
+/// Số dưới chuẩn nạp từ checkpoint giữ nguyên bit trong bộ nhớ. CPU đọc chúng là 0 (DAZ), nên
+/// làn gpu cũng phải vậy: nếu shader giữ chúng thì tích với 1e30 thành số thường, lệch hẳn `ref`.
+#[test]
+fn gpu_reads_denormal_inputs_as_zero_like_the_cpu() {
+    let dir = CaseDir::new("denormal");
+    let n = 512usize;
+    let tensor = |name: &str, bits: u32| CheckpointTensor {
+        name: name.to_string(),
+        dtype: DType::F32,
+        shape: vec![n as i64, n as i64],
+        data: bits.to_le_bytes().repeat(n * n),
+    };
+    write_checkpoint(
+        &dir.0.join("in.ckpt"),
+        &[tensor("a", 0x0040_0000), tensor("b", 1.0e30f32.to_bits())],
+    )
+    .expect("write checkpoint");
+    let program = "train T on C {\n    can_fail: true\n    a: f32[512, 512]\n    b: f32[512, 512]\n    load_checkpoint(\"in.ckpt\", a, b)\n    c = a @ b\n    s = sum(c)\n}\n";
+    let file = dir.0.join("denormal.mll");
+    std::fs::write(&file, program).expect("write program");
+    for lane in ["ref", "gpu"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mll"))
+            .arg("run")
+            .arg(&file)
+            .env("MLL_KERNEL_PATH", lane)
+            .output()
+            .expect("spawn mll");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if lane == "gpu" && !out.status.success() && std::env::var_os("MLL_REQUIRE_GPU").is_none() {
+            assert!(stderr.contains("N-0044"), "{stderr}");
+            eprintln!("SKIP: máy không có GPU dùng được:\n{stderr}");
+            return;
+        }
+        assert!(out.status.success(), "{lane}: {stderr}");
+        if lane == "gpu" {
+            assert!(stderr.contains("gpu: 1 matmul call(s) on "), "{stderr}");
+        }
+        let sum = stdout.lines().find(|l| l.starts_with("s = sum(c): "));
+        assert_eq!(sum, Some("s = sum(c): [0.0]"), "{lane}");
+    }
 }
 
 #[test]

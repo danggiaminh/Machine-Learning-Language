@@ -977,3 +977,43 @@ fn checkpoint_with_duplicate_tensor_names_is_rejected_on_read() {
         "{err}"
     );
 }
+
+/// Tensor được nạp lấy giá trị của file (kể cả khi khai initializer); tensor không nạp
+/// giữ initializer hay mẫu 1, 2, 3... và chỉ chúng bị cảnh báo.
+#[test]
+fn loaded_tensors_take_the_file_and_the_others_keep_their_fill() {
+    let dir = CaseDir::new("load_and_fill");
+    let file_a = [100.0f32, 200.0, 300.0, 400.0, 500.0, 600.0];
+    let file_c = [10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0];
+    write_ckpt(
+        &dir,
+        "m.ckpt",
+        &[
+            f32_tensor("a", &[2, 3], &file_a),
+            f32_tensor("c", &[2, 3], &file_c),
+        ],
+    );
+    let only_b = train_block(
+        "C",
+        false,
+        "    a: f32[2, 3] = zeros()\n    b: f32[2, 3] = uniform(1.0, 4)\n    s = a + b\n",
+    );
+    let (code, stdout, stderr) = run_in(&dir, "b.mll", &only_b, &[], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    let b = floats(after(&stdout, "s = a + b: "));
+    assert!(b.iter().any(|&v| v != 0.0), "{stdout}");
+    let body = "    a: f32[2, 3] = normal(1.0, 3)\n    b: f32[2, 3] = uniform(1.0, 4)\n    c: f32[2, 3]\n    d: f32[2, 3]\n    load_checkpoint(\"m.ckpt\", a, c)\n    s = a + b\n    t = c + d\n";
+    let src = train_block("C", false, body);
+    let (code, stdout, stderr) = run_in(&dir, "p.mll", &src, &[], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    let s = floats(after(&stdout, "s = a + b: "));
+    for i in 0..6 {
+        let want = f64::from(file_a[i]) + b[i];
+        assert!((s[i] - want).abs() < 0.11, "{i}: {s:?} {b:?}");
+    }
+    assert_eq!(
+        floats(after(&stdout, "t = c + d: ")),
+        [11.0, 22.0, 33.0, 44.0, 55.0, 66.0]
+    );
+    assert!(stderr.contains("input tensor(s) d;"), "{stderr}");
+}

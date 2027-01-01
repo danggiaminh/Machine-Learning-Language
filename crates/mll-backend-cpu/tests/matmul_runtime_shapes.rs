@@ -25,7 +25,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use mll_backend_cpu::blas_init::{WarmupBuffer, init as blas_init};
 use mll_backend_cpu::dispatch::{
-    StepRunOptions, TensorBinding, dispatch_matmul_checked, require_blas_ready, run_step,
+    StepRunOptions, TensorBinding, dispatch_matmul_checked, dispatch_matmul_fast_checked,
+    require_blas_ready, run_step,
 };
 use mll_backend_cpu::ffi::MllTensor;
 use mll_core::plan::types::MatmulRoute;
@@ -466,10 +467,158 @@ fn run_batch_b_case() -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
+// NaN: lane fast trùng bit lane ref qua hai wrapper dispatch.
+// ---------------------------------------------------------------------------------------------
+
+/// Một dtype: mã, số byte, ba NaN khác dấu và payload, `inf`, và mẫu bit của 1, 2, -1.5.
+type NanDtype = (i32, usize, [u64; 3], u64, [u64; 3]);
+
+const NAN_DTYPES: [NanDtype; 4] = [
+    (
+        1,
+        8,
+        [
+            0x7ff8_0000_0000_0001,
+            0xfff8_0000_0000_0002,
+            0x7ff8_0000_0000_0003,
+        ],
+        0x7ff0_0000_0000_0000,
+        [
+            0x3ff0_0000_0000_0000,
+            0x4000_0000_0000_0000,
+            0xbff8_0000_0000_0000,
+        ],
+    ),
+    (
+        2,
+        4,
+        [0x7fc0_0001, 0xffc0_0002, 0x7fc0_0003],
+        0x7f80_0000,
+        [0x3f80_0000, 0x4000_0000, 0xbfc0_0000],
+    ),
+    (
+        3,
+        2,
+        [0x7fc1, 0xffc2, 0x7fc3],
+        0x7f80,
+        [0x3f80, 0x4000, 0xbfc0],
+    ),
+    (
+        4,
+        2,
+        [0x7e01, 0xfe02, 0x7e03],
+        0x7c00,
+        [0x3c00, 0x4000, 0xbe00],
+    ),
+];
+
+/// Nhiều NaN khác bit trong a và b (dày, thưa, và chỉ có inf): out của hai lane phải trùng từng
+/// byte, kể cả khe giữa các hàng. Số thường là số nguyên nhỏ hoặc nửa nguyên nên phần hữu hạn chính
+/// xác ở cả hai lane.
+fn run_nan_bits_case() -> String {
+    const GAP: usize = 3;
+    let mut ws = vec![0u8; (4 << 20) + 64];
+    let ws_ptr = {
+        let pad = ws.as_ptr().align_offset(64);
+        ws[pad..].as_mut_ptr().cast::<c_void>()
+    };
+    let (mut calls, mut nans) = (0usize, 0usize);
+    for (dtype, bytes, nan, inf, values) in NAN_DTYPES {
+        // (lát batch, m, k, n): dot, tile nhỏ, cột đuôi, nhiều khối, B chuyển vị ở mỗi shape.
+        for (batch, m, k, n) in [
+            (1, 1, 16, 1),
+            (1, 2, 16, 2),
+            (1, 1, 40, 9),
+            (1, 40, 40, 1),
+            (1, 13, 33, 21),
+            (1, 70, 130, 71),
+            (3, 9, 20, 10),
+        ] {
+            for (every, b_transposed) in [(7, false), (7, true), (61, false), (0, false)] {
+                let fill = |len: usize, salt: usize| -> Vec<u64> {
+                    let mut data = vec![0u64; (len * bytes).div_ceil(8)];
+                    let base = data.as_mut_ptr().cast::<u8>();
+                    for i in 0..len {
+                        let h = (i + salt).wrapping_mul(0x9e37_79b1) >> 7;
+                        let bits = if every == 0 {
+                            if h.is_multiple_of(29) {
+                                inf
+                            } else {
+                                values[h % 3]
+                            }
+                        } else if h.is_multiple_of(every) {
+                            nan[h / every % 3]
+                        } else {
+                            values[h % 3]
+                        };
+                        let bits = bits.to_le_bytes();
+                        // SAFETY: phần tử i nằm trong buffer vừa cấp.
+                        unsafe {
+                            base.add(i * bytes)
+                                .copy_from_nonoverlapping(bits.as_ptr(), bytes);
+                        }
+                    }
+                    data
+                };
+                let tensor = |data: &mut Vec<u64>, shape: [usize; 3], stride: [usize; 3]| {
+                    let mut t = MllTensor {
+                        data: data.as_mut_ptr().cast(),
+                        dtype,
+                        ndim: 3,
+                        shape: [0; 8],
+                        stride: [0; 8],
+                    };
+                    for d in 0..3 {
+                        t.shape[d] = shape[d] as i64;
+                        t.stride[d] = stride[d] as i64;
+                    }
+                    t
+                };
+                let mut a = fill(batch * m * k, 1);
+                let mut b = fill(batch * k * n, 5);
+                let ta = tensor(&mut a, [batch, m, k], [m * k, k, 1]);
+                let tb = if b_transposed {
+                    tensor(&mut b, [batch, k, n], [k * n, 1, k])
+                } else {
+                    tensor(&mut b, [batch, k, n], [k * n, n, 1])
+                };
+                let ld = n + GAP;
+                let [want, got] = [false, true].map(|fast| {
+                    let mut out =
+                        vec![0x5a5a_5a5a_5a5a_5a5au64; (batch * m * ld * bytes).div_ceil(8)];
+                    let to = tensor(&mut out, [batch, m, n], [m * ld, ld, 1]);
+                    let f = if fast {
+                        dispatch_matmul_fast_checked
+                    } else {
+                        dispatch_matmul_checked
+                    };
+                    // SAFETY: descriptor trỏ buffer còn sống, out và ws tách rời đầu vào.
+                    unsafe { f(&to, &ta, &tb, &[], ws_ptr, 4 << 20) }
+                        .unwrap_or_else(|e| panic!("dtype={dtype} fast={fast}: {e:?}"));
+                    // SAFETY: như trên.
+                    let has = unsafe { mll_backend_cpu::kernels::mll_matmul_avx2_has_nan(&to) };
+                    (out, has)
+                });
+                assert!(
+                    want == got,
+                    "dtype={dtype} {batch}x[{m},{k}]x[{k},{n}] every={every} bt={b_transposed}: \
+                     ref và fast lệch bit"
+                );
+                calls += 1;
+                nans += usize::from(want.1 != 0);
+            }
+        }
+    }
+    assert!(nans * 2 > calls, "quá ít ca có NaN: {nans}/{calls}");
+    format!("{calls} lời gọi, {nans} có NaN ở out, trùng bit ref")
+}
+
+// ---------------------------------------------------------------------------------------------
 // Bảng ca
 // ---------------------------------------------------------------------------------------------
 
 const CASES: &[&str] = &[
+    "nan_fast_matches_ref_bits",
     "case1_m1n_f32_fast",
     "case1b_m1n_f32_blas",
     "case2_mn1_f32_fast",
@@ -488,6 +637,7 @@ const CASES: &[&str] = &[
 
 fn run_case(name: &str) -> String {
     match name {
+        "nan_fast_matches_ref_bits" => run_nan_bits_case(),
         // 1) (1, N) N>1: a [1,K], b [K,N] -> out [1,N]. Fast -> Own (min(M,N)=1).
         "case1_m1n_f32_fast" => run_step_case::<f32>(
             name,
@@ -670,7 +820,7 @@ fn main() {
             Err(payload) => {
                 println!(
                     "FAIL {name}: {}",
-                    panic_message(&payload).replace('\n', " ")
+                    panic_message(&*payload).replace('\n', " ")
                 );
                 n_fail += 1;
             }

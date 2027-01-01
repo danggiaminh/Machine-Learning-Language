@@ -84,8 +84,8 @@
 //! Checkpoint: Expr-statement
 //! `save_checkpoint("path"[, tên...][, every: N])` / `load_checkpoint("path"[, tên...])`
 //! với đối số đầu là Str literal, tối đa một lệnh mỗi loại; đường dẫn tương
-//! đối tính theo thư mục file `.mll` như tok loader. Load chạy sau vòng
-//! fill mẫu/tok nhưng trước runner qua `select_matching` với expected là
+//! đối tính theo thư mục file `.mll` như tok loader. Load chạy trước runner,
+//! tensor được nạp không qua vòng fill mẫu/tok, qua `select_views` với expected là
 //! các tên trong danh sách, hoặc khi không có danh sách là mọi tensor của khối
 //! chứa lệnh trong bảng shapes tại prepare (gồm cả đích do lowering tự chèn;
 //! khối không có tensor nào là N-0043); save chạy sau
@@ -114,8 +114,9 @@
 //! mỗi bước; câu trước và sau `sequence` cùng các khối khác chạy đúng một lần.
 //! Tên có trước vòng và được gán lại trong thân mang giá trị sang bước sau, sau
 //! vòng giữ giá trị của bước cuối. `sample` trong thân ở bước t dùng seed
-//! `SEED + t * 0x9E3779B97F4A7C15`. `sample` ở đỉnh khối và `paged_*` trong khối
-//! là N-0043. `s.pos` (i64 `[1]`) là vị trí của `s.last`, tính từ 0. Thân sequence
+//! `SEED + t * 0x9E3779B97F4A7C15`, `sample` ở đỉnh khối dùng đúng `SEED`.
+//! `paged_*` trong khối là N-0043. `s.pos` (i64 `[1]`) là vị trí của `s.last`,
+//! tính từ 0. Thân sequence
 //! khai được `kv: KvCache { heads, head_dim, max_tokens }` trước `repeat`
 //! (`kv_cache.rs`). Có `KvCache`, hay thân mang giá trị từ bước này sang bước
 //! sau, thì thân chạy cho mọi token của prompt trước token cuối (không append,
@@ -2613,9 +2614,8 @@ fn rename_sequence_members(expr: &mut mll_core::ast::Expr, seq: &str) {
 /// `repeat <Int>`, `count` không vượt sức chứa output (U-0304). Thân `repeat`: câu
 /// gán và câu của `KvCache` (`kv_cache.rs`), hạ ở vòng chung, rồi đúng một
 /// `<output>.append(keep next)`, rồi tối đa một `stop when next == <Int>`.
-/// `load_checkpoint` chỉ ở đỉnh khối; `sample` ở đỉnh khối và `paged_*` ở bất
-/// kỳ đâu trong khối là N-0043. `s.last`, `s.pos` vào `declared` như tensor i64
-/// `[1]`.
+/// `load_checkpoint` chỉ ở đỉnh khối; `paged_*` ở bất kỳ đâu trong khối là
+/// N-0043. `s.last`, `s.pos` vào `declared` như tensor i64 `[1]`.
 fn decode_block(
     decl: &mll_core::ast::InferDecl,
     declared: &mut HashMap<String, DeclaredTensor>,
@@ -3038,20 +3038,11 @@ fn decode_flat_stmts(
                 body_end = stmts.len();
             }
             _ => {
-                match stmt_callee(stmt) {
-                    Some("sample") => {
-                        return Err(unsupported(
-                            "`sample(...)` at the top of an infer block with a `sequence` is not lowered yet (sample inside the `repeat` body)",
-                        )
-                        .at(stmt.span()));
-                    }
-                    Some(callee) if callee.starts_with("paged_") => {
-                        return Err(unsupported(format!(
-                            "`{callee}(...)` in an infer block with a `sequence` is not lowered yet"
-                        ))
-                        .at(stmt.span()));
-                    }
-                    _ => {}
+                if let Some(callee) = stmt_callee(stmt).filter(|c| c.starts_with("paged_")) {
+                    return Err(unsupported(format!(
+                        "`{callee}(...)` in an infer block with a `sequence` is not lowered yet"
+                    ))
+                    .at(stmt.span()));
                 }
                 stmts.push(stmt.clone());
             }
@@ -3878,7 +3869,7 @@ fn file_shape(
     }
 }
 
-/// Danh sách expected cho `load_matching`: mọi tensor trong bảng
+/// Danh sách expected cho `select_views`: mọi tensor trong bảng
 /// shapes tại prepare — gồm cả đích do lowering tự chèn — theo thứ tự
 /// `order` của prepare.
 fn checkpoint_expected(

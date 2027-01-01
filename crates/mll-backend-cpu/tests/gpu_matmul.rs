@@ -393,6 +393,41 @@ fn case_fallback() {
     assert!(out.iter().all(|&v| v == 3.0 * k as f64));
 }
 
+/// Từng ma trận vừa `maxStorageBufferRange` nhưng cả ba không vừa một buffer của thiết bị: GPU từ
+/// chối trước khi chép, không báo lỗi, và ctx còn dùng được. Vec toàn 0 chưa được ghi nên không
+/// chiếm RAM thật.
+fn case_over_buffer_limit() {
+    // Bội của 12 và 32 nên bản đóng gói không có phần đệm; C dưới 4 GiB.
+    let (side, k) = (32736usize, 128usize);
+    let total = (4 * (side * side + 2 * side * k)) as u64;
+    let limit = gpu::device().expect("đã init").max_buffer_bytes;
+    if limit >= total {
+        println!("  SKIP: thiết bị nhận buffer {limit} byte, ca này chỉ cần {total}");
+        return;
+    }
+    let a = vec![0.0f32; side * k];
+    let b = vec![0.0f32; k * side];
+    let out = vec![0.0f32; side * side];
+    let desc = |v: &Vec<f32>, r: usize, c: usize| {
+        tensor(v.as_ptr() as *mut c_void, DT_F32, &[r, c], &[c, 1])
+    };
+    let before = gpu::matmul_calls();
+    let done = run_gpu_only(
+        &desc(&out, side, side),
+        &desc(&a, side, k),
+        &desc(&b, k, side),
+        gpu::DEFAULT_MAX_WORK,
+    )
+    .expect("vượt giới hạn buffer phải lùi về CPU, không phải lỗi");
+    assert!(
+        !done,
+        "GPU không được nhận {total} byte khi trần là {limit}"
+    );
+    assert_eq!(gpu::matmul_calls(), before);
+    let rm = (Layout::RowMajor, Layout::RowMajor, Layout::RowMajor);
+    compare_case(40, 33, 50, rm, gpu::DEFAULT_MAX_WORK, 3000);
+}
+
 /// Dưới ngưỡng: chạy CPU, trùng bit với `ref`. Từ ngưỡng: chạy GPU.
 fn case_threshold() {
     let small = (8usize, 8usize, 8usize);
@@ -565,7 +600,7 @@ fn main() {
         }
     };
     println!("GPU: {} (driver {})", device.name, device.driver());
-    let cases: [(&str, fn()); 11] = [
+    let cases: [(&str, fn()); 12] = [
         ("denormal_inputs", case_denormal_inputs),
         ("shapes", case_shapes),
         ("layouts", case_layouts),
@@ -577,6 +612,7 @@ fn main() {
         ("errors_match_ref", case_errors_match_ref),
         ("fallback", case_fallback),
         ("threshold", case_threshold),
+        ("over_buffer_limit", case_over_buffer_limit),
     ];
     for (name, case) in cases {
         case();

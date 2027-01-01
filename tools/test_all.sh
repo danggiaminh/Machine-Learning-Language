@@ -34,7 +34,7 @@ mkdir -p "$LOG_DIR"
 # The floor is the measured count of the current tree; raise it when tests are
 # added, lower it only with a recorded reason along with the deletion. Suites
 # with harness = false print no `test result:` line and are outside this count.
-CARGO_TEST_FLOOR=2085
+CARGO_TEST_FLOOR=2109
 
 cargo_rc=0
 # --no-fail-fast: a failing test binary must not hide the binaries after it.

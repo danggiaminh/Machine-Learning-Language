@@ -1,7 +1,7 @@
 //! Thực thi plan đã chuẩn bị trên arena step đã giữ chỗ và dựng báo cáo.
 //!
 //! [`execute_lowered`] giữ thứ tự các bước, mỗi bước một hàm: điền arena
-//! ([`fill_inputs`]), nạp checkpoint ([`load_checkpoint`]), kiểm bảng trang,
+//! và nạp checkpoint ([`fill_and_load`]), kiểm bảng trang,
 //! chạy forward ([`StepRunner`]: một lần, vòng huấn luyện hay vòng decode),
 //! backward, lưu checkpoint ([`save_checkpoint`]). Báo cáo dựng dần theo đúng
 //! thứ tự in; lỗi ở bước nào trả ngay ở bước đó và bỏ cả báo cáo.
@@ -20,8 +20,8 @@ use mll_backend_cpu::dispatch::{
 use mll_backend_cpu::paged_pool::PoolMemory;
 use mll_backend_cpu::thread_pool::ThreadPool;
 use mll_core::checkpoint::{
-    CheckpointError, CheckpointTensor, CheckpointView, check_checkpoint_path, read_checkpoint,
-    select_matching, write_checkpoint_views,
+    CheckpointError, CheckpointView, check_checkpoint_path, parse_checkpoint,
+    read_checkpoint_bytes, select_views, write_checkpoint_views,
 };
 use mll_core::codes;
 use mll_core::dtype::DType;
@@ -64,8 +64,7 @@ pub(crate) fn execute_lowered(
         return Err(alias_ws_failure());
     }
 
-    fill_inputs(prepared, arena);
-    let loaded = load_checkpoint(prepared, arena)?;
+    let loaded = fill_and_load(prepared, arena)?;
 
     // Bảng trang: giá trị đã điền và đã nạp, trước mọi kernel.
     check_paged_tables(prepared, arena)?;
@@ -411,8 +410,14 @@ fn tok_fills(prepared: &PreparedPlan) -> HashMap<&str, &[i64]> {
 /// chạm vào chúng (cổng f32 vốn đã bỏ qua i64, nhưng nhánh mẫu idx
 /// embedding / mẫu chỉ số paged ghi 4 byte/phần tử nên phải bị loại
 /// trừ tường minh theo vai trò này).
-fn fill_inputs(prepared: &PreparedPlan, arena: &mut [u8]) {
+fn fill_inputs(prepared: &PreparedPlan, arena: &mut [u8], loaded: &[String]) {
     let tables = FillTables::of_prepared(prepared);
+    // Ô mà `copy_into_arena` sẽ ghi đè trọn: điền mẫu hay khởi tạo vào đó là việc thừa.
+    let offsets = first_offsets(&prepared.plan);
+    let overwritten: HashSet<(&str, usize)> = loaded
+        .iter()
+        .filter_map(|name| offsets.get(name.as_str()).map(|&at| (name.as_str(), at)))
+        .collect();
     for t in &prepared.plan.tensors {
         let Some(&(rows, cols, fill_dtype, _ndim)) = prepared.shapes.get(&t.name) else {
             continue;
@@ -424,6 +429,9 @@ fn fill_inputs(prepared: &PreparedPlan, arena: &mut [u8]) {
         }
         let base = t.offset_bytes as usize;
         let name = t.name.as_str();
+        if overwritten.contains(&(name, base)) {
+            continue;
+        }
         // Tensor nạp từ tok: ghi i64 hàng-chính và bỏ qua MỌI đường fill
         // mẫu còn lại (nhánh tok đứng đầu vòng fill; xem ghi chú hàm).
         if let Some(&slice) = tables.tok_fills.get(name) {
@@ -438,8 +446,8 @@ fn fill_inputs(prepared: &PreparedPlan, arena: &mut [u8]) {
             }
             continue;
         }
-        // Khởi tạo trọng số: thay mẫu 1, 2, 3...; checkpoint nạp
-        // sau vòng fill nên vẫn thắng.
+        // Khởi tạo trọng số: thay mẫu 1, 2, 3...; tensor có trong
+        // checkpoint đã bỏ qua ở trên nên giá trị nạp vẫn thắng.
         if let Some(init) = prepared.weight_inits.get(name) {
             fill_weight_init(arena, base, rows.saturating_mul(cols), fill_dtype, init);
             continue;
@@ -521,7 +529,7 @@ fn fill_paged_index(arena: &mut [u8], base: usize, numel: u64, role: PagedIndexR
     }
 }
 
-/// Kết quả của [`load_checkpoint`]; rỗng khi chương trình không nạp checkpoint.
+/// Kết quả của [`fill_and_load`]; rỗng khi chương trình không nạp checkpoint.
 #[derive(Default)]
 struct LoadedCheckpoint {
     /// Số tensor đã nạp, gồm cả state optimizer (dòng `checkpoint loaded`).
@@ -533,26 +541,28 @@ struct LoadedCheckpoint {
 /// Một tensor phải có trong file: (tên trong file, dtype, shape).
 type ExpectedTensor = (String, DType, Vec<i64>);
 
-/// Nạp checkpoint: SAU vòng fill mẫu/tok/embedding/paged
-/// (nên giá trị nạp thắng pattern fill) nhưng TRƯỚC mọi runner,
+/// Điền arena rồi nạp checkpoint: tensor được nạp không qua vòng fill
+/// mẫu/tok/embedding/paged, giá trị của file là giá trị duy nhất được ghi vào ô của nó.
+/// Chạy TRƯỚC mọi runner,
 /// tại điểm arena đã cấp phát và offset từng tensor đã chốt trong
 /// plan. Expected là mọi tensor của khối chứa lệnh trong bảng shapes tại
 /// prepare (gồm cả đích do lowering tự chèn) theo thứ tự `order`;
-/// `load_matching` đảm bảo data khớp đúng shape x elem nên chép thẳng vào
+/// `select_views` đảm bảo data khớp đúng shape x elem nên chép thẳng vào
 /// slot.
 /// Tensor có trong file nhưng không có trong expected bị bỏ qua như
-/// `load_matching` đã định nghĩa. Lỗi mang nguyên diagnostic của
+/// `select_views` đã định nghĩa. Lỗi mang nguyên diagnostic của
 /// `CheckpointError` (D-0406, stops=true) và dừng trước runner.
 /// Có danh sách tên: expected chỉ gồm các tên đó theo thứ tự
 /// danh sách (prepare đã kiểm mỗi tên có slot). Có optimizer thì state
 /// của các tham số được nạp đọc từ cùng file (`train::read_optimizer_state`)
 /// và chép vào vùng session ở đầu vòng huấn luyện; không có optimizer thì
 /// tensor `optim.*` trong file bị bỏ qua như mọi tensor không được hỏi.
-fn load_checkpoint(
+fn fill_and_load(
     prepared: &PreparedPlan,
     arena: &mut [u8],
 ) -> Result<LoadedCheckpoint, DriverFailure> {
     let Some(load) = &prepared.checkpoint_load else {
+        fill_inputs(prepared, arena, &[]);
         return Ok(LoadedCheckpoint::default());
     };
     // Không danh sách: mọi biến của khối chứa lệnh; phiên bản gán lại
@@ -567,16 +577,19 @@ fn load_checkpoint(
             .collect(),
     };
     let load_failure = |e: CheckpointError| in_checkpoint(&load.resolved, checkpoint_failure(e));
-    let file = read_checkpoint(&load.resolved).map_err(load_failure)?;
+    // `file` và `loaded` mượn `bytes`: dữ liệu chỉ được chép một lần, vào arena.
+    let bytes = read_checkpoint_bytes(&load.resolved).map_err(load_failure)?;
+    let file = parse_checkpoint(&bytes).map_err(load_failure)?;
     // `targets` là tên nội bộ (slot arena), `expected` mang tên trong file;
-    // `select_matching` trả đúng thứ tự `expected` nên hai dãy khớp nhau.
+    // `select_views` trả đúng thứ tự `expected` nên hai dãy khớp nhau.
     let (targets, expected) = expected_tensors(prepared, load, &selected, &file);
-    let loaded = select_matching(&file, &expected).map_err(load_failure)?;
+    let loaded = select_views(&file, &expected).map_err(load_failure)?;
     let mut optim: Option<train::OptimLoad> = None;
     if let Some(train_plan) = &prepared.train {
         optim = train::read_optimizer_state(train_plan, &file)
             .map_err(|f| in_checkpoint(&load.resolved, f))?;
     }
+    fill_inputs(prepared, arena, &targets);
     copy_into_arena(&prepared.plan, arena, &targets, &loaded)?;
     let optim_count = optim.as_ref().map_or(0, train::OptimLoad::tensor_count);
     Ok(LoadedCheckpoint {
@@ -596,7 +609,7 @@ fn expected_tensors(
     prepared: &PreparedPlan,
     load: &CheckpointIo,
     selected: &[String],
-    file: &[CheckpointTensor],
+    file: &[CheckpointView<'_>],
 ) -> (Vec<String>, Vec<ExpectedTensor>) {
     let mut first_read: HashMap<&str, usize> = HashMap::new();
     let mut first_write: HashMap<&str, usize> = HashMap::new();
@@ -631,7 +644,7 @@ fn copy_into_arena(
     plan: &StepPlan,
     arena: &mut [u8],
     targets: &[String],
-    loaded: &[CheckpointTensor],
+    loaded: &[&CheckpointView<'_>],
 ) -> Result<(), DriverFailure> {
     let offsets = first_offsets(plan);
     for (target, tensor) in targets.iter().zip(loaded) {

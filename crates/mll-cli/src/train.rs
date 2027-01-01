@@ -73,7 +73,7 @@ use mll_backend_cpu::dispatch::{
     BackwardChain, TensorBinding, dispatch_adamw_step_checked, dispatch_amp_unscale_check_checked,
 };
 use mll_backend_cpu::ffi::{MLL_MAX_DIMS, MllTensor};
-use mll_core::checkpoint::{CheckpointTensor, CheckpointView, select_matching};
+use mll_core::checkpoint::{CheckpointView, select_views};
 use mll_core::codes::{self, consts::D_0406};
 use mll_core::dtype::DType;
 use mll_core::plan::{PlanConfig, RegionBlocks, StepPlan, check_budget};
@@ -447,11 +447,11 @@ pub(crate) fn plan_session(
 /// Đọc state optimizer của các tham số được nạp từ các tensor `file` của
 /// checkpoint. `None` khi không có tham số nào được nạp hoặc file không có
 /// tensor state nào của chúng (m, v bằng 0, `t = 0`). Thiếu một phần, dtype
-/// hay shape khác là D-0406 (`select_matching`); `optim.step` âm hoặc cộng
+/// hay shape khác là D-0406 (`select_views`); `optim.step` âm hoặc cộng
 /// `epochs` vượt i64 cũng là D-0406.
 pub(crate) fn read_optimizer_state(
     train: &TrainPlan,
-    file: &[CheckpointTensor],
+    file: &[CheckpointView<'_>],
 ) -> Result<Option<OptimLoad>, DriverFailure> {
     if train.load_params.is_empty() {
         return Ok(None);
@@ -472,10 +472,10 @@ pub(crate) fn read_optimizer_state(
     if present == 0 {
         return Ok(None);
     }
-    let found = select_matching(file, &expected).map_err(checkpoint_failure)?;
+    let found = select_views(file, &expected).map_err(checkpoint_failure)?;
     let step_bytes: [u8; 8] = found
         .last()
-        .and_then(|t| t.data.as_slice().try_into().ok())
+        .and_then(|t| t.data.as_ref().try_into().ok())
         .ok_or_else(|| {
             DriverFailure::new(
                 D_0406,
@@ -505,9 +505,9 @@ pub(crate) fn read_optimizer_state(
     for ([m, v], &i) in found.as_chunks::<2>().0.iter().zip(&train.load_params) {
         let name = step_name_of(&train.params[i].name);
         let ti = if file.iter().any(|f| f.name == name) {
-            let own = select_matching(file, &[(name.clone(), DType::I64, Vec::new())])
+            let own = select_views(file, &[(name.clone(), DType::I64, Vec::new())])
                 .map_err(checkpoint_failure)?;
-            let bytes: [u8; 8] = own[0].data.as_slice().try_into().map_err(|_| {
+            let bytes: [u8; 8] = own[0].data.as_ref().try_into().map_err(|_| {
                 DriverFailure::new(
                     D_0406,
                     format!("checkpoint tensor {name} is not 8 bytes"),
@@ -521,15 +521,15 @@ pub(crate) fn read_optimizer_state(
         } else {
             t
         };
-        moments.push((i, m.data.clone(), v.data.clone(), ti));
+        moments.push((i, m.data.to_vec(), v.data.to_vec(), ti));
     }
     let data_step = if file.iter().any(|f| f.name == DATA_STEP_NAME) {
-        let found = select_matching(
+        let found = select_views(
             file,
             &[(DATA_STEP_NAME.to_string(), DType::I64, Vec::new())],
         )
         .map_err(checkpoint_failure)?;
-        let bytes: [u8; 8] = found[0].data.as_slice().try_into().map_err(|_| {
+        let bytes: [u8; 8] = found[0].data.as_ref().try_into().map_err(|_| {
             DriverFailure::new(
                 D_0406,
                 format!("checkpoint tensor {DATA_STEP_NAME} is not 8 bytes"),

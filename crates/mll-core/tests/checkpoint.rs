@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mll_core::checkpoint::{
-    CheckpointErrorKind, CheckpointTensor, check_checkpoint_path, load_matching, read_checkpoint,
-    write_checkpoint,
+    CheckpointErrorKind, CheckpointTensor, check_checkpoint_path, load_matching, parse_checkpoint,
+    read_checkpoint, select_views, write_checkpoint,
 };
 use mll_core::codes;
 use mll_core::diag::{Phase, Responsibility};
@@ -625,4 +625,35 @@ fn check_path_rejects_symlink_whose_target_ends_with_slash() {
         "{err}"
     );
     assert!(!dir.path("x").exists(), "kiểm đường không được tạo x");
+}
+
+/// Đọc từ buffer không sao chép data: mỗi view trỏ vào chính buffer, nội dung khớp
+/// `read_checkpoint`, và `select_views` kiểm dtype, shape như `select_matching`.
+#[test]
+fn parse_borrows_tensor_data_from_the_buffer_and_matches_read() {
+    let dir = TempDir::new("parse_borrow");
+    let path = dir.path("p.ckpt");
+    write_checkpoint(&path, &sample_tensors()).expect("ghi checkpoint");
+    let bytes = std::fs::read(&path).expect("đọc file");
+    let views = parse_checkpoint(&bytes).expect("parse");
+    let owned = read_checkpoint(&path).expect("đọc checkpoint");
+    assert_eq!(views.len(), owned.len());
+    let buffer = bytes.as_ptr_range();
+    for (v, t) in views.iter().zip(&owned) {
+        assert_eq!(v.name, t.name.as_str());
+        assert_eq!((v.dtype, &v.shape[..]), (t.dtype, &t.shape[..]));
+        assert_eq!(&v.data[..], &t.data[..]);
+        assert!(
+            v.data.is_empty() || buffer.contains(&v.data.as_ptr()),
+            "{}",
+            t.name
+        );
+    }
+    let want = [("ids".to_string(), DType::I64, vec![3])];
+    let picked = select_views(&views, &want).expect("chọn ids");
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].name, "ids");
+    let bad = [("ids".to_string(), DType::I64, vec![4])];
+    let err = select_views(&views, &bad).expect_err("shape lệch phải lỗi");
+    assert_eq!(err.kind(), CheckpointErrorKind::ShapeMismatch);
 }

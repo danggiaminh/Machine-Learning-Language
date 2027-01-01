@@ -46,6 +46,7 @@ Khi tensor đầu vào chưa có giá trị, driver tự điền dữ liệu m�
 - Khối `infer` không được gọi `backward` hay `save_checkpoint`.
 - `save_checkpoint("file", w)` và `load_checkpoint("file", w)` ghi và đọc tensor theo tên. Mỗi chương trình một lệnh lưu và một lệnh nạp.
 - `save_checkpoint("file", w, every: 100)` lưu thêm sau mỗi 100 bước huấn luyện, đè lên cùng một file.
+- Khi chạy, mll đưa số dưới chuẩn về 0 (FTZ/DAZ của x86) trên mọi luồng, cho cả `ref` và `fast`: kết quả hay toán hạng có |x| < 2⁻¹²⁶ (f32), 2⁻¹⁰²² (f64) được tính là 0. Nhờ vậy huấn luyện dài không chậm đi vì số dưới chuẩn, nhưng kết quả có thể khác bit với bản chưa bật. Hằng viết trong mã nguồn vẫn được đọc đúng; giá trị nạp từ checkpoint và chỉ được chép lại thì giữ nguyên bit.
 
 ### Hàm có sẵn
 
@@ -253,17 +254,17 @@ MLL_KERNEL_PATH=gpu cargo run --release --bin mll -- run fit.mll
 
 mll gọi thẳng `libvulkan.so.1` qua FFI. Lúc build chỉ cần thư viện đó, không cần SDK; không tìm thấy thì build vẫn xong (kèm cảnh báo) và chọn `gpu` sẽ báo lỗi. Lúc chạy cần driver Vulkan của một GPU thật; bản Vulkan chạy trên CPU (llvmpipe) bị từ chối. Trên Fedora và RHEL, gói cần có là `vulkan-loader` và `mesa-vulkan-drivers`.
 
-Làn `gpu` giống `ref`, trừ một điểm: matmul `@` f32 hai chiều chạy trên GPU khi M, K, N đều từ 128 trở lên và M·K·N từ 2²⁶ (khoảng 67 triệu). Matmul nhỏ hơn, matmul mỏng, kiểu khác f32, matmul trong `backward` và mọi phép tính khác chạy trên CPU. Cuối lượt chạy, stderr cho biết bao nhiêu matmul đã lên GPU:
+Làn `gpu` giống `ref`, trừ một điểm: matmul `@` f32 hai chiều chạy trên GPU khi M, K, N đều từ 128 trở lên và M·K·N từ 2²⁶ (khoảng 67 triệu). Matmul nhỏ hơn, matmul mỏng, kiểu khác f32, matmul trong `backward` và mọi phép tính khác chạy trên CPU. Matmul vượt giới hạn bộ nhớ của thiết bị (`maxStorageBufferRange` cho từng ma trận; `maxBufferSize`, `maxMemoryAllocationSize`, cỡ heap cho cả ba ma trận gộp lại) cũng chạy trên CPU, không báo lỗi; trên HD 520 cả ba phải vừa 4 GiB. Cuối lượt chạy, stderr cho biết bao nhiêu matmul đã lên GPU:
 
 ```
-gpu: 2 matmul call(s) on Intel(R) HD Graphics 520 (SKL GT2) (driver 26.1.1); other matmuls (small, thin, non-f32, backward) ran on the CPU
+gpu: 2 matmul call(s) on Intel(R) HD Graphics 520 (SKL GT2) (driver 26.1.1); other matmuls (small, thin, over a device limit, non-f32, backward) ran on the CPU
 ```
 
 Không dùng được GPU thì mll dừng với `N-0044` (nêu thiếu gì) và không tự chuyển sang CPU; hãy chạy lại với `MLL_KERNEL_PATH=ref` hoặc `fast`. Không đủ bộ nhớ thì báo `R-0111`.
 
-Kết quả GPU không trùng bit với `ref`. Mỗi phần tử lệch không quá `2·K·2⁻²⁴·(|A|·|B|) + K·2⁻¹⁴⁹` (số hạng sau dành cho kết quả dưới chuẩn).
+Kết quả GPU không trùng bit với `ref`. Mỗi phần tử lệch không quá `2·K·2⁻²⁴·(|A|·|B|) + K·2⁻¹²⁶` (số hạng sau dành cho số dưới chuẩn, được đưa về 0).
 
-Số dưới chuẩn (|x| < 2⁻¹²⁶) được giữ như trên CPU khi thiết bị có `VK_KHR_shader_float_controls` và `shaderDenormPreserveFloat32` (HD 520 nói trên có cả hai). Thiết bị thiếu một trong hai vẫn chạy được, nhưng driver có thể đưa số dưới chuẩn của toán hạng và kết quả về 0; khi đó giới hạn trên không còn đúng với các số ấy.
+`mll` tính số dưới chuẩn (|x| < 2⁻¹²⁶) là 0, nên GPU chạy bản shader không yêu cầu giữ chúng. Ở bản này Vulkan để driver tự chọn; HD 520 nói trên đưa chúng về 0. Driver nào vẫn giữ thì đầu vào dưới chuẩn có thể làm GPU lệch CPU quá cận trên.
 
 ### Tốc độ đã đo
 
@@ -282,7 +283,7 @@ GPU tích hợp này **không nhanh hơn CPU dùng cả hai lõi**. Cả lượt
 
 ### Sửa shader
 
-Shader ở `crates/mll-backend-cpu/csrc/gpu/shaders/matmul.comp`, hai bản SPIR-V đã biên dịch nằm trong `matmul_spv.h` (giữ số dưới chuẩn) và `matmul_ftz_spv.h` (thiết bị không giữ được) nên build mll không cần trình biên dịch shader. Sửa shader thì sinh lại cả hai header (cần `glslangValidator`):
+Shader ở `crates/mll-backend-cpu/csrc/gpu/shaders/matmul.comp`, hai bản SPIR-V đã biên dịch nằm trong `matmul_spv.h` (yêu cầu giữ số dưới chuẩn; chỉ dùng khi tiến trình không bật DAZ, như ở test kernel) và `matmul_ftz_spv.h` (không yêu cầu; `mll` luôn dùng bản này) nên build mll không cần trình biên dịch shader. Sửa shader thì sinh lại cả hai header (cần `glslangValidator`):
 
 ```sh
 cd crates/mll-backend-cpu/csrc/gpu/shaders
@@ -354,9 +355,8 @@ cargo test --workspace --features fault-injection --locked --no-fail-fast
 - Type checker nhận `!=`, `<=`, `>`, `>=`, mask của `masked_fill` không phải bool và `causal` không phải bool, nhưng `mll run` chưa chạy được (`N-0043`).
 - Tham số hằng sai (`temperature` ≤ 0, `top_k` âm, `topk` với k lớn hơn số cột) báo `N-0043: planner failed` thay vì một lỗi kiểu.
 - Trong `infer`, field có giá trị khởi tạo báo `U-0302`, câu báo không nói rõ nguyên nhân.
-- Làn `ref` và `fast` có thể khác bit của NaN ở `rmsnorm`, `rope`, `max`.
 - `paged_budget` so riêng phần pool và phần metadata, không so tổng hai phần. Tổng bộ nhớ vẫn bị chặn bởi ngân sách chung.
-- Làn `gpu` chưa kiểm `maxBufferSize` của thiết bị. Chỉ ảnh hưởng matmul rất lớn (cỡ 19000 trở lên mỗi chiều trên HD 520), chưa chạy thử.
+- Với đầu vào hữu hạn gần giới hạn của f32 (cỡ 1e38 trở lên), khi tổng dở dang của `ref` bị tràn thì `ref` ra NaN hoặc inf, còn `fast` vẫn ra số hữu hạn. Áp dụng cho `dense_attention` (chiều xuôi và ngược) và `paged_attention`.
 
 ## Cấu trúc
 

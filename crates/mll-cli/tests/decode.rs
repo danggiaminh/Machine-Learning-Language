@@ -190,12 +190,29 @@ fn two_row_src(rows: u32) -> String {
     )
 }
 
-/// Chương trình greedy có sequence, nạp `mix.ckpt` (wte, w_out, lg); `top` là câu đặt ở
-/// đỉnh khối, trước sequence (rỗng nếu không có).
-fn top_sample_src(top: &str) -> String {
+/// Chương trình có sequence, nạp `mix.ckpt` (wte, w_out, lg); `top` là câu đặt ở đỉnh
+/// khối trước sequence (rỗng nếu không có), `body` là các câu trong `repeat` 4 lần,
+/// `after` là câu đặt sau sequence.
+fn top_sample_src(top: &str, body: &str, after: &str) -> String {
     format!(
-        "infer M {{\n    can_fail: true\n    input prompt: i64[seq <= 512]\n    output tokens: i64[gen <= 64]\n    wte: f32[8, 8]\n    w_out: f32[8, 8]\n    lg: f32[1, 8]\n    load_checkpoint(\"mix.ckpt\", wte, w_out, lg)\n{top}    sequence s from prompt {{\n        repeat 4 times {{\n{GREEDY_STEP}        }}\n    }}\n}}\n"
+        "infer M {{\n    can_fail: true\n    input prompt: i64[seq <= 512]\n    output tokens: i64[gen <= 64]\n    wte: f32[8, 8]\n    w_out: f32[8, 8]\n    lg: f32[1, 8]\n    load_checkpoint(\"mix.ckpt\", wte, w_out, lg)\n{top}    sequence s from prompt {{\n        repeat 4 times {{\n{body}        }}\n    }}\n{after}}}\n"
     )
+}
+
+/// Ghi `mix.ckpt` (trọng số chuỗi vòng và `lg` một hàng L) và `rows.ckpt` (cùng `lg`).
+fn write_mix(dir: &CaseDir) {
+    let mut mix = chain_weights();
+    mix.extend(rows_weights("lg", 1));
+    write_ckpt(dir, "mix.ckpt", &mix);
+    write_ckpt(dir, "rows.ckpt", &rows_weights("lg", 1));
+}
+
+/// Giá trị của `sample(lg, temp, k, seed)` trong chương trình không có sequence.
+fn plain_sample(dir: &CaseDir, temp: &str, k: u32, seed: u64) -> Vec<i64> {
+    let call = format!("sample(lg, {temp}, {k}, {seed})");
+    let (code, stdout, stderr) = run_in(dir, "plain.mll", &top_src(1, &call), &[], &[]);
+    assert_eq!(code, 0, "{call}: stdout={stdout:?} stderr={stderr:?}");
+    snapshot_ints(&stdout, "next = sample(")
 }
 
 /// Các số nguyên trong một chuỗi; dấu '-' đứng ngay trước số được giữ lại.
@@ -645,23 +662,126 @@ fn backward_in_body_is_u0302_and_without_it_runs() {
     assert_eq!(chain_decode(&dir, &[0, 2], 4), vec![3, 4, 5, 6]);
 }
 
+/// `sample` trước `sequence` chạy đúng một lần với seed nguồn: cùng giá trị với chương
+/// trình không có sequence, và vòng sinh token không đổi.
 #[test]
-fn top_level_sample_with_sequence_is_n0043_and_without_it_runs() {
+fn sample_before_sequence_matches_the_program_without_sequence() {
     let dir = CaseDir::new("top_sample");
-    let mut mix = chain_weights();
-    mix.extend(rows_weights("lg", 1));
-    write_ckpt(&dir, "mix.ckpt", &mix);
-    let bad = top_sample_src("    first = sample(lg, 1, 0, 42)\n");
-    let (code, stdout, stderr) = run_decode(&dir, "bad.mll", &bad, &[0, 2], &[]);
-    assert_eq!(code, 1, "stdout={stdout:?} stderr={stderr:?}");
-    assert!(stdout.is_empty(), "{stdout:?}");
-    assert!(stderr.contains("N-0043"), "{stderr:?}");
-    // Đối chứng: thay sample bằng op tất định ở cùng chỗ thì chạy được (lg phải có op
-    // dùng vì tensor trong danh sách checkpoint cần slot arena).
-    let ok = top_sample_src("    first = silu(lg)\n");
-    let (code, stdout, stderr) = run_decode(&dir, "ok.mll", &ok, &[0, 2], &[]);
-    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
-    assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5, 6]);
+    write_mix(&dir);
+    let mut seen = Vec::new();
+    let cases = (1..=6).map(|seed| ("1.0", 0, seed));
+    for (temp, k, seed) in cases.chain([("1.0", 1, 7), ("0.7", 3, 3), ("1.0", 3, 42)]) {
+        let want = plain_sample(&dir, temp, k, seed);
+        let top = format!("    first = sample(lg, {temp}, {k}, {seed})\n");
+        let src = top_sample_src(&top, GREEDY_STEP, "");
+        for lane in ["ref", "fast"] {
+            let env = [("MLL_KERNEL_PATH", lane)];
+            let (code, stdout, stderr) = run_decode(&dir, "top.mll", &src, &[0, 2], &env);
+            assert_eq!(code, 0, "{lane} {top}: stdout={stdout:?} stderr={stderr:?}");
+            let got = snapshot_ints(&stdout, "first = sample(");
+            assert_eq!(got, want, "{lane} {top}: {stdout:?}");
+            assert_eq!(bracket_ints(&stdout, "tokens: ["), vec![3, 4, 5, 6]);
+        }
+        seen.extend(want);
+    }
+    // Đối chứng độ nhạy: các ca lấy mẫu không ra cùng một chỉ số.
+    seen.sort_unstable();
+    seen.dedup();
+    assert!(seen.len() > 2, "{seen:?}");
+}
+
+/// Token lấy mẫu trước `sequence` đi vào thân và được mang sang từng bước.
+#[test]
+fn sample_before_sequence_carries_the_token_into_the_repeat_body() {
+    let dir = CaseDir::new("top_sample_carry");
+    write_mix(&dir);
+    let body = "            x = embedding(t, wte)\n            logits = x @ w_out\n            t = argmax(logits)\n            tokens.append(keep t)\n";
+    for seed in [1, 3, 4, 5] {
+        let first = plain_sample(&dir, "1.0", 0, seed)[0];
+        let top = format!("    t = sample(lg, 1.0, 0, {seed})\n");
+        let src = top_sample_src(&top, body, "");
+        let want: Vec<i64> = (1..=4).map(|step| (first + step) % 8).collect();
+        for lane in ["ref", "fast"] {
+            let env = [("MLL_KERNEL_PATH", lane)];
+            let (code, stdout, stderr) = run_decode(&dir, "carry.mll", &src, &[0, 2], &env);
+            assert_eq!(
+                code, 0,
+                "{lane} {seed}: stdout={stdout:?} stderr={stderr:?}"
+            );
+            let got = bracket_ints(&stdout, "tokens: [");
+            assert_eq!(got, want, "{lane} {seed}: {stdout:?}");
+        }
+    }
+}
+
+/// Đối chứng: cùng câu `sample` đặt sau `sequence` vẫn chưa hạ được.
+/// `sample` sau `sequence` chạy đúng một lần với seed nguồn: bằng chương trình không có
+/// sequence (seed không bị dịch theo số bước của vòng), kể cả khi vòng dừng sớm.
+#[test]
+fn sample_after_sequence_matches_the_program_without_sequence() {
+    let dir = CaseDir::new("after_sample");
+    write_mix(&dir);
+    let cases = (1..=6).map(|seed| ("1.0", 0, seed));
+    for (temp, k, seed) in cases.chain([("1.0", 1, 7), ("0.7", 3, 3), ("1.0", 3, 42)]) {
+        let want = plain_sample(&dir, temp, k, seed);
+        let before = format!("    first = sample(lg, {temp}, {k}, {seed})\n");
+        let after = format!("    extra = sample(lg, {temp}, {k}, {seed})\n");
+        let runs = [
+            ("", GREEDY_STEP.to_string(), vec![3, 4, 5, 6]),
+            (before.as_str(), stop_step(4), vec![3, 4]),
+        ];
+        for (top, body, tokens) in runs {
+            let src = top_sample_src(top, &body, &after);
+            for lane in ["ref", "fast"] {
+                let env = [("MLL_KERNEL_PATH", lane)];
+                let (code, stdout, stderr) = run_decode(&dir, "after.mll", &src, &[0, 2], &env);
+                assert_eq!(code, 0, "{lane} {after}: {stdout:?} {stderr:?}");
+                let got = snapshot_ints(&stdout, "extra = sample(");
+                assert_eq!(got, want, "{lane} {after}: {stdout:?}");
+                assert_eq!(bracket_ints(&stdout, "tokens: ["), tokens);
+            }
+        }
+    }
+}
+
+/// `sample` sau `sequence` đọc giá trị của bước cuối: `top_k` 1 trên `logits` của thân
+/// ra đúng token cuối, và biến mang sang giữ mọi lần cộng (một token prompt, bốn bước).
+#[test]
+fn sample_after_sequence_reads_the_values_left_by_the_loop() {
+    let dir = CaseDir::new("after_sample_loop");
+    write_mix(&dir);
+    let last = "    end = sample(logits, 1.0, 1, 5)\n";
+    // `logits` khai trước vòng: tên chỉ có trong thân thì sau vòng không còn.
+    for (body, want) in [(GREEDY_STEP.to_string(), 6), (stop_step(4), 4)] {
+        let src = top_sample_src("    logits = silu(lg)\n", &body, last);
+        let (code, stdout, stderr) = run_decode(&dir, "last.mll", &src, &[0, 2], &[]);
+        assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+        assert_eq!(
+            snapshot_ints(&stdout, "end = sample("),
+            vec![want],
+            "{stdout:?}"
+        );
+    }
+    let start = "    acc = silu(lg)\n";
+    let body = format!("            acc = acc + lg\n{GREEDY_STEP}");
+    let adds = "    acc = acc + lg\n".repeat(5);
+    for seed in 1..=6 {
+        let after = format!("    extra = sample(acc, 1.0, 0, {seed})\n");
+        let plain = format!(
+            "infer M {{\n    can_fail: true\n    lg: f32[1, 8]\n    load_checkpoint(\"rows.ckpt\", lg)\n{start}{adds}{after}}}\n"
+        );
+        let (code, stdout, stderr) = run_in(&dir, "acc.mll", &plain, &[], &[]);
+        assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+        let want = snapshot_ints(&stdout, "extra = sample(");
+        let src = top_sample_src(start, &body, &after);
+        let (code, stdout, stderr) = run_decode(&dir, "carried.mll", &src, &[0, 2], &[]);
+        assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+        assert_eq!(
+            snapshot_ints(&stdout, "extra = sample("),
+            want,
+            "{stdout:?}"
+        );
+    }
 }
 
 #[test]

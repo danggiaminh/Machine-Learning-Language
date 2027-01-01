@@ -778,7 +778,35 @@ impl<'a> Reader<'a> {
 /// Cả file được đọc trước mọi phép kiểm; lỗi đọc hay hết bộ nhớ là
 /// [`CheckpointErrorKind::Io`], nêu đường dẫn và nguyên nhân.
 pub fn read_checkpoint(path: &Path) -> Result<Vec<CheckpointTensor>, CheckpointError> {
-    let bytes = std::fs::read(path).map_err(|e| CheckpointError::io(path, e))?;
+    let bytes = read_checkpoint_bytes(path)?;
+    parse_checkpoint(&bytes)?
+        .into_iter()
+        .map(|view| {
+            // `to_vec` hủy cả tiến trình khi hết bộ nhớ; data có thể lớn gần bằng file nên bản
+            // sao phải cấp phát được phép lỗi.
+            let mut data: Vec<u8> = Vec::new();
+            data.try_reserve_exact(view.data.len())
+                .map_err(|_| CheckpointError::io(path, std::io::ErrorKind::OutOfMemory.into()))?;
+            data.extend_from_slice(&view.data);
+            Ok(CheckpointTensor {
+                name: view.name.into_owned(),
+                dtype: view.dtype,
+                shape: view.shape.into_owned(),
+                data,
+            })
+        })
+        .collect()
+}
+
+/// Đọc cả file vào bộ nhớ cho [`parse_checkpoint`]; lỗi đọc hay hết bộ nhớ là
+/// [`CheckpointErrorKind::Io`].
+pub fn read_checkpoint_bytes(path: &Path) -> Result<Vec<u8>, CheckpointError> {
+    std::fs::read(path).map_err(|e| CheckpointError::io(path, e))
+}
+
+/// Các phép kiểm của [`read_checkpoint`] trên nội dung file đã đọc; tên và data của mỗi
+/// tensor mượn thẳng từ `bytes`, không sao chép.
+pub fn parse_checkpoint(bytes: &[u8]) -> Result<Vec<CheckpointView<'_>>, CheckpointError> {
     if bytes.len() < CKPT_HEADER_LEN {
         return Err(CheckpointError::TruncatedHeader {
             actual_len: bytes.len(),
@@ -796,19 +824,18 @@ pub fn read_checkpoint(path: &Path) -> Result<Vec<CheckpointTensor>, CheckpointE
     let tensor_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
 
     let mut reader = Reader {
-        bytes: &bytes,
+        bytes,
         pos: CKPT_HEADER_LEN,
     };
     // Không reserve theo tensor_count chưa kiểm: file giả có thể khai số
     // lượng khổng lồ trong header 16 byte. Vec tự lớn dần theo tensor thật.
-    let mut tensors: Vec<CheckpointTensor> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut tensors: Vec<CheckpointView<'_>> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for tensor_index in 0..tensor_count as usize {
         let name_len = reader.u16(tensor_index, "name_len")? as usize;
         let name_bytes = reader.take(name_len, tensor_index, None, "name")?;
         let name = std::str::from_utf8(name_bytes)
-            .map_err(|_| CheckpointError::InvalidUtf8Name { tensor_index })?
-            .to_string();
+            .map_err(|_| CheckpointError::InvalidUtf8Name { tensor_index })?;
         if name.is_empty() {
             return Err(CheckpointError::InvalidName {
                 tensor_index,
@@ -817,61 +844,57 @@ pub fn read_checkpoint(path: &Path) -> Result<Vec<CheckpointTensor>, CheckpointE
         }
         // Tên trùng trong file bị chối như ở `write_checkpoint` (không lấy
         // ngầm bản đầu).
-        if !seen.insert(name.clone()) {
-            return Err(CheckpointError::DuplicateName { name });
+        if !seen.insert(name) {
+            return Err(CheckpointError::DuplicateName {
+                name: name.to_string(),
+            });
         }
         let dtype_code = reader.i32(tensor_index, "dtype_code")?;
         let dtype =
             DType::from_code(dtype_code).ok_or_else(|| CheckpointError::InvalidDtypeCode {
-                tensor: name.clone(),
+                tensor: name.to_string(),
                 code: dtype_code,
             })?;
         let ndim = reader.u32(tensor_index, "ndim")? as usize;
         if ndim > CKPT_MAX_DIMS {
             return Err(CheckpointError::TooManyDims {
-                tensor: name.clone(),
+                tensor: name.to_string(),
                 ndim,
             });
         }
         let mut shape: Vec<i64> = Vec::with_capacity(ndim);
         for dim in 0..ndim {
-            let value = reader.i64(tensor_index, &name)?;
+            let value = reader.i64(tensor_index, name)?;
             if value < 0 {
                 return Err(CheckpointError::NegativeShape {
-                    tensor: name.clone(),
+                    tensor: name.to_string(),
                     dim,
                     value,
                 });
             }
             shape.push(value);
         }
-        let nbytes = reader.u64(tensor_index, &name)?;
+        let nbytes = reader.u64(tensor_index, name)?;
         let expected =
             expected_bytes(&shape, dtype).ok_or_else(|| CheckpointError::ShapeOverflow {
-                tensor: name.clone(),
+                tensor: name.to_string(),
             })?;
         if expected != u128::from(nbytes) {
             return Err(CheckpointError::SizeMismatch {
-                tensor: name.clone(),
+                tensor: name.to_string(),
                 expected,
                 actual: u128::from(nbytes),
             });
         }
         let data_len = usize::try_from(nbytes).map_err(|_| CheckpointError::ShapeOverflow {
-            tensor: name.clone(),
+            tensor: name.to_string(),
         })?;
-        let raw = reader.take(data_len, tensor_index, Some(&name), "data")?;
-        // `to_vec` hủy cả tiến trình khi hết bộ nhớ; data có thể lớn gần bằng file nên bản sao
-        // phải cấp phát được phép lỗi.
-        let mut data: Vec<u8> = Vec::new();
-        data.try_reserve_exact(raw.len())
-            .map_err(|_| CheckpointError::io(path, std::io::ErrorKind::OutOfMemory.into()))?;
-        data.extend_from_slice(raw);
-        tensors.push(CheckpointTensor {
-            name,
+        let data = reader.take(data_len, tensor_index, Some(name), "data")?;
+        tensors.push(CheckpointView {
+            name: Cow::Borrowed(name),
             dtype,
-            shape,
-            data,
+            shape: Cow::Owned(shape),
+            data: Cow::Borrowed(data),
         });
     }
     if reader.remaining() != 0 {
@@ -905,27 +928,64 @@ pub fn select_matching(
     tensors: &[CheckpointTensor],
     expected: &[(String, DType, Vec<i64>)],
 ) -> Result<Vec<CheckpointTensor>, CheckpointError> {
-    let mut out: Vec<CheckpointTensor> = Vec::with_capacity(expected.len());
+    Ok(find_matching(tensors, expected)?
+        .into_iter()
+        .cloned()
+        .collect())
+}
+
+/// Như [`select_matching`] trên kết quả của [`parse_checkpoint`]: trả tham chiếu, không
+/// sao chép data.
+pub fn select_views<'s, 'a>(
+    views: &'s [CheckpointView<'a>],
+    expected: &[(String, DType, Vec<i64>)],
+) -> Result<Vec<&'s CheckpointView<'a>>, CheckpointError> {
+    find_matching(views, expected)
+}
+
+/// Tên, dtype, shape của một tensor đã đọc, sở hữu hay mượn.
+trait Entry {
+    fn entry(&self) -> (&str, DType, &[i64]);
+}
+
+impl Entry for CheckpointTensor {
+    fn entry(&self) -> (&str, DType, &[i64]) {
+        (&self.name, self.dtype, &self.shape)
+    }
+}
+
+impl Entry for CheckpointView<'_> {
+    fn entry(&self) -> (&str, DType, &[i64]) {
+        (&self.name, self.dtype, &self.shape)
+    }
+}
+
+fn find_matching<'s, T: Entry>(
+    tensors: &'s [T],
+    expected: &[(String, DType, Vec<i64>)],
+) -> Result<Vec<&'s T>, CheckpointError> {
+    let mut out: Vec<&T> = Vec::with_capacity(expected.len());
     for (name, dtype, shape) in expected {
         let found = tensors
             .iter()
-            .find(|t| &t.name == name)
+            .find(|t| t.entry().0 == name)
             .ok_or_else(|| CheckpointError::MissingTensor { name: name.clone() })?;
-        if found.dtype != *dtype {
+        let (_, found_dtype, found_shape) = found.entry();
+        if found_dtype != *dtype {
             return Err(CheckpointError::DtypeMismatch {
                 name: name.clone(),
                 expected: *dtype,
-                found: found.dtype,
+                found: found_dtype,
             });
         }
-        if &found.shape != shape {
+        if found_shape != shape.as_slice() {
             return Err(CheckpointError::ShapeMismatch {
                 name: name.clone(),
                 expected: shape.clone(),
-                found: found.shape.clone(),
+                found: found_shape.to_vec(),
             });
         }
-        out.push(found.clone());
+        out.push(found);
     }
     Ok(out)
 }
