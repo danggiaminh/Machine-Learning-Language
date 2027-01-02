@@ -9,6 +9,35 @@
 //! OSXSAVE bật và XCR0 giữ trạng thái SSE + AVX. Với `f16c` std chỉ đọc bit
 //! CPUID, nên điều kiện OS của nó đi theo hai cờ kia.
 
+/// Bật FTZ và DAZ cho luồng gọi; luồng tạo sau đó thừa hưởng. Số dưới chuẩn trong phép SSE/AVX
+/// thành 0. Ngoài x86_64 không làm gì. Không có hàm tắt: driver gọi một lần trước khi chạy.
+///
+/// Rust gấp hằng theo môi trường mặc định, nên sau lời gọi này mã Rust không được dựa vào kết
+/// quả của phép toán có số dưới chuẩn.
+// Ranh giới: lời gọi C không con trỏ.
+#[allow(unsafe_code)]
+pub fn set_ftz_daz() {
+    // SAFETY: hàm C không nhận con trỏ, chỉ bật hai bit FTZ, DAZ trong MXCSR của luồng này;
+    // mặt nạ ngoại lệ và chế độ làm tròn giữ nguyên.
+    unsafe { crate::kernels::mll_fp_set_ftz_daz() }
+}
+
+/// Bit bf16 của `x`, làm tròn tới số chẵn gần nhất như kernel cast.
+// Ranh giới: lời gọi C không con trỏ.
+#[allow(unsafe_code)]
+pub fn f32_to_bf16(x: f32) -> u16 {
+    // SAFETY: hàm C thuần trên giá trị, không con trỏ, không trạng thái.
+    unsafe { crate::ffi::raw::mll_abi_f32_to_bf16(x) }
+}
+
+/// Bit f16 của `x`, làm tròn tới số chẵn gần nhất như kernel cast.
+// Ranh giới: lời gọi C không con trỏ.
+#[allow(unsafe_code)]
+pub fn f32_to_f16(x: f32) -> u16 {
+    // SAFETY: hàm C thuần trên giá trị, không con trỏ, không trạng thái.
+    unsafe { crate::ffi::raw::mll_abi_f32_to_f16(x) }
+}
+
 /// Hàm thuần: `Ok` khi đủ cả ba cờ, không thì `Err` mang tên các cờ thiếu.
 pub fn check_fast_features(avx2: bool, fma: bool, f16c: bool) -> Result<(), Vec<&'static str>> {
     let missing: Vec<&'static str> = [("avx2", avx2), ("fma", fma), ("f16c", f16c)]

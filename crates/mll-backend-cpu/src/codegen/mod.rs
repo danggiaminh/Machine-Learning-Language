@@ -1,18 +1,25 @@
 //! Sinh mã tùy chọn cho làn `fast`, bật bằng `MLL_CODEGEN=cranelift|llvm`.
 //!
 //! Hai việc: gộp chuỗi phép từng phần tử f32 liên tiếp thành một vòng lặp
-//! ([`fuse`]) và sinh một lượt AdamW ([`adamw`]). Cả hai dựng cùng một biểu
-//! diễn trung gian ([`Program`]) rồi hạ xuống Cranelift hoặc LLVM. Mỗi phép
+//! (`fuse`) và sinh một lượt AdamW ([`adamw`]). Cả hai dựng cùng một biểu
+//! diễn trung gian (`Program`) rồi hạ xuống Cranelift hoặc LLVM. Mỗi phép
 //! giữ đúng thứ tự toán hạng và làm tròn đúng một lần như kernel C (không gộp
 //! nhân-cộng thành FMA).
 //!
 //! Mặc định tắt. Bản build mặc định không kèm backend nào và đi đúng đường cũ.
 
 pub mod adamw;
+// Gọi con trỏ hàm do JIT sinh.
+#[allow(unsafe_code)]
+mod call;
 pub(crate) mod fuse;
 #[cfg(feature = "jit-cranelift")]
+// Đổi địa chỉ mã của Cranelift thành con trỏ hàm.
+#[allow(unsafe_code)]
 mod lower_cranelift;
 #[cfg(feature = "jit-llvm")]
+// Gọi C API của LLVM.
+#[allow(unsafe_code)]
 mod lower_llvm;
 #[cfg(test)]
 mod tests;
@@ -21,9 +28,6 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-
-use crate::dispatch::BINARY_PARALLEL_MIN_NUMEL;
-use crate::thread_pool::ThreadPool;
 
 /// Tensor nhỏ hơn ngưỡng này đi đường kernel C: chi phí kiểm và gọi hàm sinh
 /// mã không đáng.
@@ -205,53 +209,4 @@ fn lower(mode: CodegenMode, program: &Program) -> Result<KernelFn, String> {
         CodegenMode::Llvm => lower_llvm::compile(program),
         _ => Err("this build has no backend for that mode".to_string()),
     }
-}
-
-/// Chạy `kernel` trên phần tử `0..n`. Khi `n` đủ lớn và có `pool` nhiều hơn một
-/// worker, chia thành các khoảng liên tiếp dài bội 8 (ngưỡng và cách chia như
-/// binary song song).
-///
-/// # Safety
-/// - `kernel` dịch từ một [`Program`] có đúng `bufs.len()` buffer và
-///   `scalars.len()` scalar.
-/// - Mỗi `bufs[k]` trỏ `n` phần tử f32 hợp lệ, căn 4 byte; hai buffer bất kỳ rời
-///   nhau hoặc trùng đúng địa chỉ đầu.
-/// - Không tác nhân nào khác đọc hay ghi các buffer này trong lúc chạy.
-pub(crate) unsafe fn run_kernel(
-    kernel: KernelFn,
-    bufs: &[*mut f32],
-    scalars: &[f32],
-    n: usize,
-    pool: Option<&ThreadPool>,
-) {
-    let threads = pool.map_or(1, ThreadPool::thread_count);
-    let Some(pool) = pool.filter(|_| threads > 1 && n >= BINARY_PARALLEL_MIN_NUMEL) else {
-        // SAFETY: theo `# Safety`.
-        unsafe { kernel(bufs.as_ptr(), scalars.as_ptr(), n) };
-        return;
-    };
-    struct SendPtr(*mut f32);
-    // SAFETY: mỗi khoảng chỉ đọc/ghi phần tử `start..start+len` của từng buffer;
-    // các khoảng rời nhau, hai buffer trùng đúng địa chỉ cũng chỉ chạm cùng chỉ
-    // số trong một khoảng. `execute_batch` trả về sau khi mọi khoảng xong.
-    unsafe impl Send for SendPtr {}
-    let chunk = n.div_ceil(threads).next_multiple_of(8);
-    let jobs: Vec<_> = (0..n.div_ceil(chunk))
-        .map(|k| {
-            let start = k * chunk;
-            let len = chunk.min(n - start);
-            let bufs: Vec<SendPtr> = bufs
-                .iter()
-                // SAFETY: `start < n`, mỗi buffer dài `n` phần tử.
-                .map(|&p| SendPtr(unsafe { p.add(start) }))
-                .collect();
-            let scalars = scalars.to_vec();
-            move || {
-                let raw: Vec<*mut f32> = bufs.iter().map(|p| p.0).collect();
-                // SAFETY: theo `# Safety` của `run_kernel` trên khoảng này.
-                unsafe { kernel(raw.as_ptr(), scalars.as_ptr(), len) }
-            }
-        })
-        .collect();
-    pool.execute_batch(jobs);
 }

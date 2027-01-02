@@ -976,7 +976,7 @@ mod sys {
     const MAP_SHARED: c_int = 0x01;
     const EINTR: i32 = 4;
 
-    // Nguyên mẫu glibc x86_64 (off_t = i64, size_t = usize), chép tay vì không dùng crate libc.
+    // SAFETY: nguyên mẫu glibc x86_64 (off_t = i64, size_t = usize), chép tay vì không dùng crate libc.
     // Khối này chỉ khai báo; mỗi lời gọi bên dưới có lý do an toàn riêng.
     unsafe extern "C" {
         fn getrlimit(resource: c_int, rlim: *mut RLimit) -> c_int;

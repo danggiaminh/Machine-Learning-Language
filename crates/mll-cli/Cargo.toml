@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
 
+# CLI chỉ gọi API an toàn của mll-backend-cpu: cấm hẳn `unsafe`, kể cả trong `tests/`.
+[lints.rust]
+unsafe_code = "forbid"
+
 [[bin]]
 name = "mll"
 path = "src/main.rs"

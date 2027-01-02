@@ -400,7 +400,8 @@ typedef struct fa_worker_arg {
 struct fa_executor {
     pthread_mutex_t init_mutex; /* khóa chuyển state NONE -> INITTING -> READY */
     pthread_cond_t init_cond;   /* chờ kèm init_mutex khi state đang INITTING */
-    int state;                  /* FA_EXEC_*; 0 khi ctx là buffer toàn 0 chưa init */
+    int state;                  /* FA_EXEC_*; 0 khi ctx là buffer toàn 0 chưa init. Ghi dưới
+                                 * init_mutex; đọc không khóa chỉ ở fa_executor_threads (acquire) */
     int mutex_ready;            /* 1 sau executor_init/ensure đã init init_mutex */
     uint64_t magic;             /* FA_EXEC_MAGIC sau executor_init/ensure */
     int threads_setting;        /* số luồng caller đặt; < 1 coi như 1 */
@@ -475,9 +476,11 @@ static void fa_executor_ensure(fa_executor *e) {
         return;
     }
     /* NONE: chưa init (kể cả ctx toàn 0 chưa qua executor_init) -> tự init 1 luồng. */
-    e->state = FA_EXEC_INITTING;
+    /* state, threads_setting, magic ghi bằng __atomic vì fa_executor_threads và
+     * mll_matmul_avx2_executor_threads đọc chúng không giữ init_mutex. */
+    __atomic_store_n(&e->state, FA_EXEC_INITTING, __ATOMIC_RELAXED);
     if (e->threads_setting < 1) {
-        e->threads_setting = 1;
+        __atomic_store_n(&e->threads_setting, 1, __ATOMIC_RELAXED);
     }
     pthread_mutex_init(&e->mutex, NULL);
     pthread_cond_init(&e->work_cond, NULL);
@@ -501,8 +504,9 @@ static void fa_executor_ensure(fa_executor *e) {
         ++created;
     }
     e->participants = created + 1;
-    e->magic = FA_EXEC_MAGIC;
-    e->state = FA_EXEC_READY;
+    __atomic_store_n(&e->magic, FA_EXEC_MAGIC, __ATOMIC_RELAXED);
+    /* release: ai đọc thấy READY bằng acquire thì thấy participants đã chốt ở trên. */
+    __atomic_store_n(&e->state, FA_EXEC_READY, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&e->init_cond);
     pthread_mutex_unlock(&e->init_mutex);
 }
@@ -513,6 +517,8 @@ static void fa_executor_ensure(fa_executor *e) {
  * đã tạo không thu hẹp được. Nhánh sàn chỉ chạm tới khi executor bị đổi luồng sau khi
  * pool đã chạy — ngoài hợp đồng ở ref/matmul.h — và giữ ws đủ slot cho số luồng pool
  * thật sự dùng thay vì tràn slot.
+ * Không giữ khóa: luồng khác có thể đang ở fa_executor_ensure trên cùng ctx. Chỉ đọc
+ * participants sau khi acquire thấy READY, từ đó trở đi không ai ghi nó nữa.
  */
 static int fa_executor_threads(const fa_executor *e) {
     int t;
@@ -520,8 +526,8 @@ static int fa_executor_threads(const fa_executor *e) {
     if (e == NULL) {
         return 1;
     }
-    t = e->threads_setting;
-    if (e->state == FA_EXEC_READY && e->participants > t) {
+    t = __atomic_load_n(&e->threads_setting, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == FA_EXEC_READY && e->participants > t) {
         t = e->participants;
     }
     return t < 1 ? 1 : t;
@@ -716,7 +722,7 @@ MLL_API void mll_matmul_avx2_executor_set_threads(fa_executor *exec, int threads
 
 /* Số luồng hiệu dụng của executor hiện tại; ctx NULL hoặc chưa init trả 1. */
 MLL_API int mll_matmul_avx2_executor_threads(const fa_executor *exec) {
-    if (exec == NULL || exec->magic != FA_EXEC_MAGIC) {
+    if (exec == NULL || __atomic_load_n(&exec->magic, __ATOMIC_RELAXED) != FA_EXEC_MAGIC) {
         return 1;
     }
     return fa_executor_threads(exec);

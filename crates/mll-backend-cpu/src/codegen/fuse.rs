@@ -18,13 +18,13 @@ use std::sync::atomic::Ordering;
 use mll_core::dtype::DType;
 use mll_core::plan::{BinaryOpKind, PlannedTensor, ScaleAxpyKind, StepPlan, UnaryOpKind};
 
-use super::{CodegenMode, FUSED_GROUPS, FUSED_OPS, MIN_NUMEL, Node, Program, compile, run_kernel};
+use super::call::{CheckedBuffers, Kernel, run_kernel};
+use super::{CodegenMode, FUSED_GROUPS, FUSED_OPS, MIN_NUMEL, Node, Program};
 use crate::dispatch::{
-    OnOpDone, StepOpQueues, StepRunCtx, TensorBinding, binary_flat_contiguous, check_float_scalar,
+    OnOpDone, StepOpQueues, StepRunCtx, TensorBinding, check_float_scalar,
     descriptor_outside_arena, notify_op_done,
 };
-use crate::ffi::{MLL_MAX_DIMS, MllTensor};
-use crate::paged_pool::tensor_byte_range;
+use crate::ffi::MLL_MAX_DIMS;
 
 /// Trần số op của một nhóm, giữ thời gian dịch và số giá trị sống cùng lúc có
 /// hạn; chuỗi dài hơn thành nhiều nhóm.
@@ -67,7 +67,6 @@ struct Group {
     /// Tên tensor của từng buffer.
     names: Vec<String>,
     shape: Vec<i64>,
-    numel: usize,
     alphas: Vec<f64>,
     /// `(đích, toán hạng đọc)` của từng op (không kể `y` của axpy): phải rời nhau.
     reads: Vec<(usize, usize)>,
@@ -307,7 +306,7 @@ impl FusionPlan {
     ) -> Self {
         let usage = Usage::new(plan);
         // Shape chung của mọi toán hạng khi op gộp được.
-        let eligible = |c: &Candidate<'a>| -> Option<(&'a [i64], usize)> {
+        let eligible = |c: &Candidate<'a>| -> Option<&'a [i64]> {
             if usage.ops_at.get(&c.index) != Some(&1) {
                 return None;
             }
@@ -321,7 +320,7 @@ impl FusionPlan {
                 Kind::Relu(x) | Kind::Scale(_, x) | Kind::Axpy(_, x) | Kind::Cast(x) => same(x),
                 Kind::Binary(_, a, b) => same(a) && same(b),
             };
-            (inputs_same && numel >= MIN_NUMEL).then_some((shape, numel))
+            (inputs_same && numel >= MIN_NUMEL).then_some(shape)
         };
         // Vùng `(offset, cỡ)` của đích; hai tên planner xếp chồng có cùng vùng.
         let slot = |name: &str| {
@@ -333,10 +332,10 @@ impl FusionPlan {
         let mut groups = HashMap::new();
         let mut run: Vec<Candidate<'a>> = Vec::new();
         let mut run_slots: HashSet<(u64, u64)> = HashSet::new();
-        let mut run_shape: (&'a [i64], usize) = (&[], 0);
-        let mut flush = |run: &mut Vec<Candidate<'a>>, (shape, numel): (&'a [i64], usize)| {
+        let mut run_shape: &'a [i64] = &[];
+        let mut flush = |run: &mut Vec<Candidate<'a>>, shape: &'a [i64]| {
             if run.len() >= 2 {
-                groups.insert(run[0].index, Group::new(run, shape, numel, &usage));
+                groups.insert(run[0].index, Group::new(run, shape, &usage));
             }
             run.clear();
         };
@@ -444,7 +443,7 @@ impl<'a> Builder<'a> {
 }
 
 impl Group {
-    fn new(run: &[Candidate<'_>], shape: &[i64], numel: usize, usage: &Usage<'_>) -> Self {
+    fn new(run: &[Candidate<'_>], shape: &[i64], usage: &Usage<'_>) -> Self {
         let mut b = Builder::default();
         let mut reads = Vec::new();
         for (position, c) in run.iter().enumerate() {
@@ -515,7 +514,6 @@ impl Group {
             ops: run.iter().map(|c| (c.index, c.out.to_string())).collect(),
             names: b.names.iter().map(|&name| name.to_string()).collect(),
             shape: shape.to_vec(),
-            numel,
             alphas: b.alphas,
             reads,
             first_write: b.first_write,
@@ -525,9 +523,13 @@ impl Group {
         }
     }
 
-    /// Con trỏ của từng buffer khi mọi điều kiện của lượt chạy đạt. `observed`:
-    /// có người đọc đích của từng op sau khi nó xong.
-    fn checked_buffers(&self, ctx: &StepRunCtx<'_>, observed: bool) -> Option<Vec<*mut f32>> {
+    /// Buffer của nhóm khi mọi điều kiện của lượt chạy đạt. `observed`: có
+    /// người đọc đích của từng op sau khi nó xong.
+    fn checked_buffers<'v>(
+        &self,
+        ctx: &StepRunCtx<'v>,
+        observed: bool,
+    ) -> Option<CheckedBuffers<'v>> {
         let f32_code = DType::F32 as i32;
         if self
             .alphas
@@ -536,44 +538,34 @@ impl Group {
         {
             return None;
         }
-        let mut bufs = Vec::with_capacity(self.names.len());
-        let mut ranges = Vec::with_capacity(self.names.len());
+        let mut views = Vec::with_capacity(self.names.len());
         for name in &self.names {
-            let desc: MllTensor = (ctx.tensor_desc)(name).ok()?;
-            descriptor_outside_arena(&desc, ctx.forbidden_ranges).ok()?;
-            let ndim = self.shape.len();
-            if desc.dtype != f32_code
-                || usize::try_from(desc.ndim).ok() != Some(ndim)
-                || desc.shape[..ndim] != self.shape[..]
-                || !binary_flat_contiguous(&desc, ndim)
-                || desc.data.is_null()
-                || !desc.data.addr().is_multiple_of(size_of::<f32>())
-            {
+            let view = (ctx.tensor_view)(name).ok()?;
+            descriptor_outside_arena(view.desc(), ctx.forbidden_ranges).ok()?;
+            if view.shape() != &self.shape[..] {
                 return None;
             }
-            ranges.push(tensor_byte_range(&desc).ok()?);
-            bufs.push(desc.data.cast::<f32>());
+            views.push(view);
         }
-        let overlap = |x: (usize, usize), y: (usize, usize)| x.0 < y.1 && y.0 < x.1;
+        // Hai buffer chung bộ nhớ thì trùng đúng cả khoảng.
+        let bufs = CheckedBuffers::new(&views)?;
         // Đích giao toán hạng đọc của cùng op: kernel C trả MLL_E_ALIAS.
         if self
             .reads
             .iter()
-            .any(|&(out, input)| overlap(ranges[out], ranges[input]))
+            .any(|&(out, input)| bufs.overlap(out, input))
         {
             return None;
         }
         // Một op đọc bộ nhớ sau khi một tên khác cùng chỗ đã bị ghi.
         let stale = |write: Option<usize>, load: Option<usize>| matches!((write, load), (Some(w), Some(l)) if w < l);
-        for i in 0..bufs.len() {
-            for j in i + 1..bufs.len() {
-                if !overlap(ranges[i], ranges[j]) {
+        for i in 0..views.len() {
+            for j in i + 1..views.len() {
+                if !bufs.overlap(i, j) {
                     continue;
                 }
                 let (wi, wj) = (self.first_write[i], self.first_write[j]);
-                // Chỉ cho trùng đúng hoàn toàn.
-                if ranges[i] != ranges[j]
-                    || (observed && wi.is_some() && wj.is_some())
+                if (observed && wi.is_some() && wj.is_some())
                     || stale(wj, self.last_load[i])
                     || stale(wi, self.last_load[j])
                 {
@@ -588,10 +580,7 @@ impl Group {
 /// Chạy nhóm bắt đầu tại `op_index`, nếu có và mọi điều kiện đạt: khi đó lấy
 /// các op của nhóm khỏi hàng đợi, gọi `on_op_done` đủ từng op theo thứ tự và
 /// trả `true`. Trả `false` thì chưa byte nào bị ghi.
-///
-/// # Safety
-/// Như `run_step_inner`, với `ctx` dựng từ đúng tham số của lượt chạy đó.
-pub(crate) unsafe fn fuse_run(
+pub(crate) fn fuse_run(
     ctx: &StepRunCtx<'_>,
     queues: &mut StepOpQueues<'_>,
     op_index: u32,
@@ -611,14 +600,13 @@ pub(crate) unsafe fn fuse_run(
         Some(elided) if !observed => elided,
         _ => &group.full,
     };
-    let Some(kernel) = compile(run.mode, program) else {
+    let Some(kernel) = Kernel::compile(run.mode, program) else {
         return false;
     };
     let scalars: Vec<f32> = group.alphas.iter().map(|&a| a as f32).collect();
-    // SAFETY: `kernel` dịch từ `program` (buffer và scalar đúng số lượng);
-    // `checked_buffers` đã kiểm mỗi buffer đủ `numel` phần tử f32 căn 4, hai
-    // buffer rời nhau hoặc trùng đúng; arena của lượt chạy không ai khác ghi.
-    unsafe { run_kernel(kernel, &bufs, &scalars, group.numel, ctx.thread_pool) };
+    if !run_kernel(&kernel, &bufs, &scalars, ctx.thread_pool) {
+        return false;
+    }
     FUSED_GROUPS.fetch_add(1, Ordering::Relaxed);
     FUSED_OPS.fetch_add(group.ops.len() as u64, Ordering::Relaxed);
     for (index, name) in &group.ops {

@@ -3,20 +3,8 @@
 //!
 //! File này chỉ có một test: số đo là đỉnh RSS của mọi tiến trình con.
 
+use mll_backend_cpu::mem_query::children_peak_rss_kib;
 use std::process::Command;
-
-/// Đỉnh RSS (KiB) của các tiến trình con đã kết thúc.
-fn children_peak_kib() -> i64 {
-    unsafe extern "C" {
-        fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
-    }
-    const RUSAGE_CHILDREN: i32 = -1;
-    let mut usage = [0i64; 18];
-    // SAFETY: `struct rusage` của Linux x86-64 dài 144 byte (hai timeval rồi 14 long).
-    let rc = unsafe { getrusage(RUSAGE_CHILDREN, &mut usage) };
-    assert_eq!(rc, 0);
-    usage[4] // ru_maxrss
-}
 
 #[test]
 fn saving_after_training_needs_no_extra_memory() {
@@ -39,7 +27,7 @@ fn saving_after_training_needs_no_extra_memory() {
             .status()
             .expect("chạy mll");
         assert!(status.success());
-        children_peak_kib()
+        children_peak_rss_kib().expect("getrusage")
     };
     let without = peak_of("");
     let with = peak_of("    save_checkpoint(\"o.ckpt\")\n");

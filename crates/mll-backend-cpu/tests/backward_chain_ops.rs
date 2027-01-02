@@ -20,9 +20,10 @@ use mll_backend_cpu::dispatch::{
     dispatch_matmul_backward_checked, dispatch_max_backward_checked,
     dispatch_mean_backward_checked, dispatch_mul_backward_checked, dispatch_rope_backward_checked,
     dispatch_scale_checked, dispatch_sum_backward_checked, require_blas_ready, run_backward_chain,
-    run_step,
+    run_step, safe,
 };
 use mll_backend_cpu::ffi::MllTensor;
+use mll_backend_cpu::region::ProbeRegion;
 use mll_core::autodiff::{BackwardGraph, BackwardStep, ForwardOp, Graph, TensorId, build_backward};
 use mll_core::dtype::DType;
 use mll_core::plan::planner::{
@@ -2768,6 +2769,187 @@ fn case_forward_binding_negative_stride_refused() {
 
 // Điểm vào (harness = false): init BLAS trước mọi ca, rồi chạy tuần tự các ca.
 
+/// Chuỗi an toàn của `c`, tiền kiểm trên vùng chưa cấp thật.
+fn safe_chain(c: &Chain) -> safe::BackwardChain<'_> {
+    let arena = ProbeRegion::new(c.plan.s_step_bytes).expect("vùng hỏi");
+    let grad = ProbeRegion::new(c.grad.len as u64).expect("vùng hỏi");
+    safe::BackwardChain::new(
+        &c.plan,
+        &c.graph,
+        &c.backward,
+        &c.names,
+        &c.bindings,
+        &c.gbindings,
+        &arena,
+        &grad,
+        c.seed,
+        1.0,
+    )
+    .expect("tiền kiểm chuỗi an toàn phải Ok")
+}
+
+/// Mọi byte của arena grad (kể cả phần đệm không được chạm) như bản con trỏ, trên hai bộ arena
+/// khác địa chỉ, gọi từ luồng không phải luồng init BLAS.
+fn case_safe_chain_matches_raw_bits() {
+    let work = || {
+        let chains = [
+            ("gelu_mean", gelu_mean_chain()),
+            ("layernorm w=b", ln_shared_chain()),
+            (
+                "matmul bf16",
+                matmul_forward_chain(3, Some(DType::BF16), true),
+            ),
+        ];
+        for (who, mut c) in chains {
+            let before = Buf::from_bytes(c.grad.bytes());
+            let fwd = Buf::from_bytes(c.fwd.bytes());
+            c.run_default()
+                .unwrap_or_else(|e| panic!("[{who}] bản thô: {e:?}"));
+            let needed = c.needed().expect("bản thô đã chạy được");
+            let chain = safe_chain(&c);
+            assert_eq!(chain.workspace_bytes(), needed, "[{who}] workspace");
+            let asked = safe::backward_chain_workspace(
+                &c.plan,
+                &c.graph,
+                &c.backward,
+                &c.names,
+                &c.bindings,
+                &c.gbindings,
+                fwd.bytes(),
+                before.bytes(),
+                c.seed,
+            );
+            assert_eq!(asked.ok(), Some(needed), "[{who}] hỏi workspace");
+
+            let mut ws = Buf::new(needed, 0);
+            for round in 0..2 {
+                let mut arena = Buf::from_bytes(fwd.bytes());
+                let mut grad = Buf::from_bytes(before.bytes());
+                chain
+                    .run(arena.bytes_mut(), grad.bytes_mut(), ws.bytes_mut())
+                    .unwrap_or_else(|e| panic!("[{who}] lượt {round}: {e:?}"));
+                same_bits(who, grad.bytes(), c.grad.bytes());
+                same_bits(who, arena.bytes(), c.fwd.bytes());
+            }
+            let mut arena = Buf::from_bytes(fwd.bytes());
+            let mut grad = Buf::from_bytes(before.bytes());
+            safe::run_backward_chain(
+                &c.plan,
+                &c.graph,
+                &c.backward,
+                &c.names,
+                &c.bindings,
+                &c.gbindings,
+                arena.bytes_mut(),
+                grad.bytes_mut(),
+                ws.bytes_mut(),
+                c.seed,
+                1.0,
+            )
+            .unwrap_or_else(|e| panic!("[{who}] một lượt: {e:?}"));
+            same_bits(who, grad.bytes(), c.grad.bytes());
+        }
+    };
+    std::thread::spawn(work)
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+}
+
+/// Arena, grad hay workspace ngắn hoặc lệch căn bị chối, arena grad còn nguyên 0xFF.
+fn case_safe_chain_refuses_bad_regions() {
+    let c = ln_shared_chain();
+    let chain = safe_chain(&c);
+    let (arena_len, needed) = (c.plan.s_step_bytes as usize, chain.workspace_bytes());
+    // Lát grad cuối kết thúc trước phần đệm căn 64 của nó.
+    let grad_len = c.grad_off.last().unwrap() + c.grad_len.last().unwrap();
+    let mut arena = Buf::new(arena_len + 64, 0);
+    let mut grad = Buf::new(grad_len + 64, 0xFF);
+    let mut ws = Buf::new(needed + 64, 0);
+    let all = |len: usize| 0..len;
+    let bad = [
+        (
+            all(arena_len - 1),
+            all(grad_len),
+            all(needed),
+            "step arena holds",
+        ),
+        (
+            4..arena_len + 4,
+            all(grad_len),
+            all(needed),
+            "step arena is not aligned",
+        ),
+        (
+            all(arena_len),
+            all(grad_len - 1),
+            all(needed),
+            "grad arena holds",
+        ),
+        (
+            all(arena_len),
+            all(0),
+            all(needed),
+            "grad arena holds 0 bytes",
+        ),
+        (
+            all(arena_len),
+            4..grad_len + 4,
+            all(needed),
+            "grad arena is not aligned",
+        ),
+        (
+            all(arena_len),
+            all(grad_len),
+            8..needed + 8,
+            "workspace is not aligned",
+        ),
+    ];
+    for (a, g, w, want) in bad {
+        let result = chain.run(
+            &mut arena.bytes_mut()[a],
+            &mut grad.bytes_mut()[g],
+            &mut ws.bytes_mut()[w],
+        );
+        match result {
+            Err(DispatchError::DescriptorInsideArena { detail }) => {
+                assert!(detail.contains(want), "{detail:?} không chứa {want:?}");
+            }
+            other => panic!("{want}: kỳ vọng DescriptorInsideArena, được {other:?}"),
+        }
+    }
+    for short in [0, needed - 1] {
+        let result = chain.run(
+            &mut arena.bytes_mut()[..arena_len],
+            &mut grad.bytes_mut()[..grad_len],
+            &mut ws.bytes_mut()[..short],
+        );
+        match result {
+            Err(DispatchError::WorkspaceTooSmall {
+                needed: n,
+                provided,
+            }) => {
+                assert_eq!((n, provided), (needed, short));
+            }
+            other => panic!("ws {short} byte: kỳ vọng WorkspaceTooSmall, được {other:?}"),
+        }
+    }
+    assert!(grad.bytes().iter().all(|b| *b == 0xFF), "grad bị ghi");
+
+    let fwd = ProbeRegion::new(c.plan.s_step_bytes).expect("vùng hỏi");
+    let asked = safe::backward_chain_workspace(
+        &c.plan,
+        &c.graph,
+        &c.backward,
+        &c.names,
+        &c.bindings,
+        &c.gbindings,
+        &fwd,
+        &grad.bytes()[..grad_len - 1],
+        c.seed,
+    );
+    assert!(asked.is_err(), "hỏi trên grad ngắn: {asked:?}");
+}
+
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         s.to_string()
@@ -2793,7 +2975,15 @@ fn main() {
         std::process::exit(2);
     }
 
-    let cases: [(&str, fn()); 46] = [
+    let cases: [(&str, fn()); 48] = [
+        (
+            "safe_chain_matches_raw_bits",
+            case_safe_chain_matches_raw_bits,
+        ),
+        (
+            "safe_chain_refuses_bad_regions",
+            case_safe_chain_refuses_bad_regions,
+        ),
         ("prepared_chain_runs_again", case_prepared_chain_runs_again),
         ("gelu_direct", case_gelu_direct),
         ("layernorm_direct", case_layernorm_direct),

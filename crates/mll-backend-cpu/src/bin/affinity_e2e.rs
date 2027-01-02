@@ -40,22 +40,22 @@
 //! con trỏ executor, nhưng con trỏ đó (`matmul_avx2_executor` và
 //! `AVX2_EXECUTOR_ADDR`) là private phía dispatch, không lộ qua API pub
 //! nào. Harness ghi `null` kèm lý do thay vì đoán số luồng thật.
+#![forbid(unsafe_code)]
 
 use mll_backend_cpu::blas_init::{self, WarmupBuffer};
+use mll_backend_cpu::dispatch::safe::{StepRunOptions, run_step};
 use mll_backend_cpu::dispatch::{
-    DispatchError, StepRunOptions, TensorBinding, open_session, run_step,
+    DispatchError, TensorBinding, affinity_physical_cores, open_session,
 };
-use mll_backend_cpu::kernels;
 use mll_backend_cpu::mem_query::CpuMemoryQuery;
+use mll_backend_cpu::region::AlignedArena;
 use mll_core::plan::types::MatmulRoute;
 use mll_core::plan::{
     CPU_FIXED_OVERHEAD_BYTES, KernelPath, MatmulCallSpec, MatmulOperandSpec, PlanConfig,
     RegionBlocks, SessionPlanInput, StepPlan, TensorSpec, plan_step, verify_step,
 };
 use std::env;
-use std::ffi::c_void;
 use std::process::ExitCode;
-use std::ptr::NonNull;
 use std::time::Instant;
 
 /// Mã dtype theo `mll_common.h` (F64=1, F32=2), khớp `TensorBinding.dtype_code`
@@ -450,55 +450,13 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     })
 }
 
-/// Buffer workspace căn 64 byte, cấp bằng `alloc_zeroed` với layout tường
-/// minh (Vec<u8> thường không đảm bảo căn 64).
-struct AlignedBuffer {
-    ptr: NonNull<u8>,
-    layout: std::alloc::Layout,
-    len: usize,
-}
-
-impl AlignedBuffer {
-    fn new(capacity_bytes: usize) -> Result<AlignedBuffer, String> {
-        let rounded = capacity_bytes
-            .max(WS_ALIGN)
-            .div_ceil(WS_ALIGN)
-            .checked_mul(WS_ALIGN)
-            .ok_or_else(|| format!("workspace capacity tran so: {capacity_bytes}"))?;
-        let layout = std::alloc::Layout::from_size_align(rounded, WS_ALIGN).map_err(|e| {
-            format!("layout workspace khong hop le ({rounded} bytes, align {WS_ALIGN}): {e}")
-        })?;
-        // SAFETY: layout vừa kiểm hợp lệ; alloc_zeroed trả null hoặc vùng
-        // đủ `rounded` byte đã zero và căn `WS_ALIGN`.
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
-        if raw.is_null() {
-            return Err(format!(
-                "cap phat workspace that bai ({rounded} bytes align {WS_ALIGN})"
-            ));
-        }
-        let ptr =
-            NonNull::new(raw).ok_or_else(|| "alloc_zeroed tra null sau khi da kiem".to_string())?;
-        Ok(AlignedBuffer {
-            ptr,
-            layout,
-            len: rounded,
-        })
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut c_void {
-        self.ptr.as_ptr() as *mut c_void
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-}
-
-impl Drop for AlignedBuffer {
-    fn drop(&mut self) {
-        // SAFETY: ptr/layout từ cấp phát ở `new`, chưa giải phóng lần nào.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
+/// Buffer căn 64 byte đã zero, cho arena và workspace (`Vec<u8>` thường không đảm bảo căn 64).
+fn aligned_buffer(len: usize, what: &str) -> Result<AlignedArena, Fail> {
+    AlignedArena::zeroed(len, WS_ALIGN as u64).ok_or_else(|| {
+        Fail::error(format!(
+            "cap phat {what} that bai ({len} bytes align {WS_ALIGN})"
+        ))
+    })
 }
 
 /// Nhân đã kiểm tràn cho kích thước tensor (u64), kèm nhãn để báo rõ.
@@ -594,38 +552,6 @@ fn raw_bits(value: f64, dtype_code: i32) -> u64 {
     }
 }
 
-/// Đọc số lõi trong affinity hiện tại của tiến trình, đúng đường dispatch
-/// dùng lúc chốt executor: buffer `Vec<u64>` do caller cấp, gấp đôi số từ
-/// khi C trả -1 (tối đa 8 lần), hỏng nữa thì rơi về số lõi vật lý.
-/// SAFETY ở điểm gọi: con trỏ + độ dài byte là vùng mask vừa cấp; hàm C chỉ
-/// đọc histogram bit trong lúc gọi, không lưu con trỏ.
-fn read_affinity_cores() -> i32 {
-    const WORD_BYTES: usize = core::mem::size_of::<u64>();
-    // SAFETY: hàm C không tham số, chỉ trả kích thước mask khuyến nghị.
-    let asked = unsafe { kernels::mll_matmul_avx2_affinity_mask_bytes() };
-    let asked = if asked == 0 { 128 } else { asked };
-    let mut words = asked.div_ceil(WORD_BYTES).max(1);
-    let mut cores = -1;
-    for _ in 0..=8 {
-        let mut mask = vec![0u64; words];
-        cores = unsafe {
-            kernels::mll_matmul_avx2_affinity_cores(
-                mask.as_mut_ptr() as *mut c_void,
-                mask.len() * WORD_BYTES,
-            )
-        };
-        if cores != -1 {
-            break;
-        }
-        words = words.saturating_mul(2);
-    }
-    if cores == -1 {
-        // SAFETY: hàm C không tham số, chỉ trả số lõi vật lý của máy.
-        cores = unsafe { kernels::mll_matmul_avx2_physical_cores() };
-    }
-    cores
-}
-
 /// Gọi `run_step` một lần kèm probe workspace: nếu dispatcher
 /// báo `WorkspaceTooSmall` thì tăng buffer lên lũy thừa hai vừa đủ rồi
 /// gọi lại. Chỉ lần gọi THÀNH CÔNG mới trả thời gian; chỉ các lần thử lại
@@ -637,9 +563,8 @@ fn read_affinity_cores() -> i32 {
 fn call_timed(
     plan: &StepPlan,
     bindings: &[TensorBinding],
-    arena_ptr: *mut c_void,
-    forbidden: &[(usize, usize)],
-    ws: &mut AlignedBuffer,
+    arena: &mut [u8],
+    ws: &mut AlignedArena,
     reporter: &mut Reporter,
 ) -> Result<u64, Fail> {
     // Bộ đếm retry cục bộ theo từng lời gọi đo: chỉ các lần báo
@@ -656,21 +581,7 @@ fn call_timed(
         }
         reporter.ws_capacity_bytes = Some(ws.len());
         let start = Instant::now();
-        // SAFETY: plan/bindings/arena/forbidden/ws do caller giữ sống trong
-        // suốt lời gọi; arena đủ `plan.s_step_bytes`, ws căn 64 và không giao
-        // arena (buffer riêng); không tác nhân khác ghi vào các vùng này;
-        // chạy trên luồng chính đã init BLAS.
-        let result = unsafe {
-            run_step(
-                plan,
-                bindings,
-                arena_ptr,
-                forbidden,
-                ws.as_mut_ptr(),
-                ws.len(),
-                StepRunOptions::default(),
-            )
-        };
+        let result = run_step(plan, bindings, arena, ws, StepRunOptions::default());
         let elapsed = start.elapsed();
         match result {
             Ok(()) => {
@@ -690,10 +601,7 @@ fn call_timed(
                 while capacity < needed {
                     capacity = capacity.saturating_mul(2);
                 }
-                let mut grown = AlignedBuffer::new(capacity).map_err(|e| {
-                    Fail::error(format!("cap lai workspace sau WorkspaceTooSmall: {e}"))
-                })?;
-                std::mem::swap(ws, &mut grown);
+                *ws = aligned_buffer(capacity, "workspace sau WorkspaceTooSmall")?;
                 reporter.ws_capacity_bytes = Some(ws.len());
             }
             Err(e) => {
@@ -802,7 +710,7 @@ fn check_route(cfg: &Config, plan: &StepPlan, reporter: &mut Reporter) -> Result
 }
 
 /// Mở session bằng query thật; callback giữ chỗ cấp arena một lần.
-fn reserve_arena(plan: &StepPlan) -> Result<Vec<u8>, Fail> {
+fn reserve_arena(plan: &StepPlan) -> Result<AlignedArena, Fail> {
     let blocks = RegionBlocks::from_step_plan(
         plan,
         RegionBlocks {
@@ -812,15 +720,15 @@ fn reserve_arena(plan: &StepPlan) -> Result<Vec<u8>, Fail> {
     );
     let arena_len =
         to_usize(plan.s_step_bytes.max(64), "arena_len (s_step_bytes)").map_err(Fail::error)?;
-    let mut reserved_arena: Option<Vec<u8>> = None;
+    let mut reserved_arena = None;
     open_session(&CpuMemoryQuery, &blocks, CPU_FIXED_OVERHEAD_BYTES, || {
-        reserved_arena = Some(vec![0u8; arena_len]);
+        reserved_arena = Some(aligned_buffer(arena_len, "arena step"));
         Ok(())
     })
     .map_err(|e| Fail::error(format!("open_session that bai: {e}")))?;
     reserved_arena.ok_or_else(|| {
         Fail::error("reserve callback khong chay du open_session thanh cong; dung do".to_string())
-    })
+    })?
 }
 
 /// Điền arena theo offset planner đã chốt; out không điền (kernel ghi).
@@ -902,19 +810,15 @@ fn measure(
     arena: &mut [u8],
     reporter: &mut Reporter,
 ) -> Result<(), Fail> {
-    let forbidden = [(arena.as_ptr() as usize, arena.len())];
-    let arena_ptr = arena.as_mut_ptr() as *mut c_void;
-
-    let mut ws = AlignedBuffer::new(WS_MIN_CAPACITY)
-        .map_err(|e| Fail::error(format!("cap workspace khoi dau that bai: {e}")))?;
+    let mut ws = aligned_buffer(WS_MIN_CAPACITY, "workspace khoi dau")?;
     reporter.ws_capacity_bytes = Some(ws.len());
 
     for _ in 0..cfg.prime {
-        let ns = call_timed(plan, bindings, arena_ptr, &forbidden, &mut ws, reporter)?;
+        let ns = call_timed(plan, bindings, arena, &mut ws, reporter)?;
         reporter.prime_ns.push(ns);
     }
     for _ in 0..cfg.iters {
-        let ns = call_timed(plan, bindings, arena_ptr, &forbidden, &mut ws, reporter)?;
+        let ns = call_timed(plan, bindings, arena, &mut ws, reporter)?;
         reporter.measured_ns.push(ns);
     }
     Ok(())
@@ -1015,7 +919,7 @@ fn run(cfg: &Config, reporter: &mut Reporter) -> Result<(), Fail> {
     // Own đầu tiên, khi run_step gọi
     // dispatch_matmul_fast_checked. Bin không đổi affinity giữa chừng nên
     // executor đó dùng cùng affinity đọc ở đây.
-    let affinity = read_affinity_cores();
+    let affinity = affinity_physical_cores();
     reporter.affinity_cores = if affinity > 0 { Some(affinity) } else { None };
 
     // 4) Điền a/b vào arena và dựng binding.

@@ -128,6 +128,8 @@ fn start() -> Result<Jit, String> {
     }
 }
 
+/// # Safety
+/// Target x86 của LLVM đã khởi tạo.
 unsafe fn target_machine() -> Result<LLVMTargetMachineRef, String> {
     // SAFETY: chuỗi do LLVM cấp được giải phóng bằng `LLVMDisposeMessage`.
     unsafe {
@@ -157,6 +159,8 @@ unsafe fn target_machine() -> Result<LLVMTargetMachineRef, String> {
     }
 }
 
+/// # Safety
+/// `message` là null hoặc chuỗi do LLVM cấp, chưa giải phóng; hàm giải phóng nó.
 unsafe fn take_message(message: *mut c_char) -> String {
     if message.is_null() {
         return String::new();
@@ -169,6 +173,8 @@ unsafe fn take_message(message: *mut c_char) -> String {
     }
 }
 
+/// # Safety
+/// `error` là null hoặc lỗi LLVM chưa dùng; hàm tiêu thụ nó.
 unsafe fn check(error: LLVMErrorRef) -> Result<(), String> {
     if error.is_null() {
         return Ok(());
@@ -182,6 +188,8 @@ unsafe fn check(error: LLVMErrorRef) -> Result<(), String> {
     }
 }
 
+/// # Safety
+/// `module` và `machine` còn sống và không luồng nào khác dùng.
 unsafe fn optimise(module: LLVMModuleRef, machine: LLVMTargetMachineRef) -> Result<(), String> {
     // SAFETY: module và target machine còn sống; chuỗi và tùy chọn được giải phóng.
     unsafe {
@@ -220,6 +228,9 @@ struct Emit<'p> {
 
 impl Emit<'_> {
     /// Địa chỉ phần tử `i` của buffer.
+    ///
+    /// # Safety
+    /// Builder đang đứng ở một khối lệnh của hàm đang dựng; mọi giá trị LLVM thuộc cùng context còn sống.
     unsafe fn address(&self, buffer: usize, i: LLVMValueRef) -> LLVMValueRef {
         let mut index = [i];
         // SAFETY: builder đang ở một block của hàm.
@@ -235,6 +246,8 @@ impl Emit<'_> {
         }
     }
 
+    /// # Safety
+    /// Builder đang đứng ở một khối lệnh của hàm đang dựng; mọi giá trị LLVM thuộc cùng context còn sống.
     unsafe fn sqrt(&self, value: LLVMValueRef) -> LLVMValueRef {
         // SAFETY: intrinsic `llvm.sqrt` nhận đúng kiểu của toán hạng.
         unsafe {
@@ -255,6 +268,9 @@ impl Emit<'_> {
     }
 
     /// Tính mọi nút tại phần tử `i`; `scalars` và `zero` cùng kiểu `ty`.
+    ///
+    /// # Safety
+    /// Builder đang đứng ở một khối lệnh của hàm đang dựng; mọi giá trị LLVM thuộc cùng context còn sống.
     unsafe fn nodes(
         &self,
         scalars: &[LLVMValueRef],
@@ -296,6 +312,8 @@ impl Emit<'_> {
         values
     }
 
+    /// # Safety
+    /// Builder đang đứng ở một khối lệnh của hàm đang dựng; mọi giá trị LLVM thuộc cùng context còn sống.
     unsafe fn stores(&self, values: &[LLVMValueRef], i: LLVMValueRef) {
         for &(buffer, node) in &self.program.stores {
             // SAFETY: builder đang ở block đã phát `values`.
@@ -307,6 +325,8 @@ impl Emit<'_> {
     }
 }
 
+/// # Safety
+/// `context` và module còn sống và không luồng nào khác dùng.
 unsafe fn emit_function(
     context: LLVMContextRef,
     module: LLVMModuleRef,

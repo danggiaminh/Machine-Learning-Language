@@ -7,68 +7,54 @@
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
-use mll_core::dtype::DType;
 use mll_core::plan::KernelPath;
 
-use super::{ADAMW_STEPS, CodegenMode, MIN_NUMEL, Node, Program, compile};
-use crate::dispatch::{binary_flat_contiguous, descriptor_outside_arena};
-use crate::ffi::{MLL_MAX_DIMS, MllTensor};
-use crate::paged_pool::tensor_byte_range;
+use super::call::{CheckedBuffers, Kernel, run_kernel};
+use super::{ADAMW_STEPS, CodegenMode, MIN_NUMEL, Node, Program};
+use crate::dispatch::check_descriptors_outside;
+use crate::optim::{AdamwParams, AdamwTensors};
+use crate::region::TensorView;
 
-/// Chạy một bước AdamW của một param bằng mã sinh ra. Trả `false` khi không áp
-/// dụng (chế độ tắt, không phải làn fast, đầu vào không đạt điều kiện, hoặc
-/// không dịch được); khi đó chưa byte nào bị ghi và caller gọi
-/// [`crate::dispatch::dispatch_adamw_step_checked`], nên mọi lỗi là đúng lỗi
-/// của đường đó.
-///
-/// # Safety
-/// Như [`crate::dispatch::dispatch_adamw_step_checked`].
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn try_adamw_step(
+/// Chạy một bước AdamW của một param bằng mã sinh ra. Trả `false` khi không áp dụng (chế độ tắt,
+/// không phải làn fast, đầu vào không đạt điều kiện, hoặc không dịch được); khi đó chưa byte nào
+/// bị ghi.
+pub(crate) fn try_step(
     mode: CodegenMode,
     path: KernelPath,
-    param: &MllTensor,
-    grad: &MllTensor,
-    exp_avg: &MllTensor,
-    exp_avg_sq: &MllTensor,
-    step: i64,
-    lr: f64,
-    beta1: f64,
-    beta2: f64,
-    weight_decay: f64,
-    eps: f64,
+    tensors: &AdamwTensors<'_>,
+    params: &AdamwParams,
     forbidden: &[(usize, usize)],
 ) -> bool {
     if mode == CodegenMode::Off || path != KernelPath::Fast {
         return false;
     }
-    let Some(scalars) = coefficients(step, lr, beta1, beta2, weight_decay, eps) else {
+    let Some(scalars) = coefficients(params) else {
         return false;
     };
-    let Some((bufs, numel)) = buffers([param, grad, exp_avg, exp_avg_sq], forbidden) else {
+    let Some(bufs) = buffers(tensors, forbidden) else {
         return false;
     };
-    let Some(kernel) = compile(mode, program()) else {
+    let Some(kernel) = Kernel::compile(mode, program()) else {
         return false;
     };
-    // SAFETY: `program` có 4 buffer và 9 scalar; `buffers` đã kiểm mỗi buffer đủ
-    // `numel` phần tử f32 căn 4 và bốn khoảng byte đôi một rời nhau; data hợp
-    // lệ, không ai khác ghi theo `# Safety` của hàm.
-    unsafe { kernel(bufs.as_ptr(), scalars.as_ptr(), numel) };
-    ADAMW_STEPS.fetch_add(1, Ordering::Relaxed);
-    true
+    let ran = run_kernel(&kernel, &bufs, &scalars, None);
+    if ran {
+        ADAMW_STEPS.fetch_add(1, Ordering::Relaxed);
+    }
+    ran
 }
 
 /// `[b1, c1, b2, c2, bc1, bc2, eps, lr, lrwd]` đúng như kernel C tính cho f32;
 /// `None` khi kernel C sẽ từ chối (hoặc wrapper dispatcher chối trước).
-fn coefficients(
-    step: i64,
-    lr: f64,
-    beta1: f64,
-    beta2: f64,
-    weight_decay: f64,
-    eps: f64,
-) -> Option<[f32; 9]> {
+fn coefficients(params: &AdamwParams) -> Option<[f32; 9]> {
+    let AdamwParams {
+        step,
+        lr,
+        beta1,
+        beta2,
+        weight_decay,
+        eps,
+    } = *params;
     let non_negative = |v: f64| v.is_finite() && v >= 0.0;
     let is_beta = |b: f64| (0.0..1.0).contains(&b);
     let fits_f32 = |v: f64| v <= f64::from(f32::MAX);
@@ -101,44 +87,26 @@ fn coefficients(
     ])
 }
 
-/// Con trỏ `[param, grad, exp_avg, exp_avg_sq]` và số phần tử khi cả bốn là f32
-/// liền mạch cùng shape, đủ lớn, ngoài vùng cấm và đôi một rời nhau.
-fn buffers(
-    tensors: [&MllTensor; 4],
+/// Buffer `[param, grad, exp_avg, exp_avg_sq]` khi cả bốn là f32 liền mạch cùng shape, đủ lớn,
+/// descriptor ngoài vùng cấm và đôi một rời nhau.
+fn buffers<'v>(
+    tensors: &AdamwTensors<'v>,
     forbidden: &[(usize, usize)],
-) -> Option<([*mut f32; 4], usize)> {
-    let [param, ..] = tensors;
-    let ndim = usize::try_from(param.ndim).ok()?;
-    if ndim == 0 || ndim > MLL_MAX_DIMS {
+) -> Option<CheckedBuffers<'v>> {
+    let AdamwTensors {
+        param,
+        grad,
+        exp_avg,
+        exp_avg_sq,
+    } = tensors;
+    let views = [param, grad, exp_avg, exp_avg_sq];
+    check_descriptors_outside(&views.map(TensorView::desc), forbidden).ok()?;
+    if views.iter().any(|view| view.shape() != param.shape()) {
         return None;
     }
-    let mut numel: usize = 1;
-    for &dim in &param.shape[..ndim] {
-        numel = numel.checked_mul(usize::try_from(dim).ok()?)?;
-    }
-    if numel < MIN_NUMEL {
-        return None;
-    }
-    let mut ranges = [(0usize, 0usize); 4];
-    for (t, range) in tensors.iter().zip(&mut ranges) {
-        descriptor_outside_arena(t, forbidden).ok()?;
-        if t.dtype != DType::F32 as i32
-            || t.ndim != param.ndim
-            || t.shape[..ndim] != param.shape[..ndim]
-            || !binary_flat_contiguous(t, ndim)
-            || t.data.is_null()
-            || !t.data.addr().is_multiple_of(size_of::<f32>())
-        {
-            return None;
-        }
-        *range = tensor_byte_range(t).ok()?;
-    }
-    for (i, a) in ranges.iter().enumerate() {
-        if ranges[i + 1..].iter().any(|b| a.0 < b.1 && b.0 < a.1) {
-            return None;
-        }
-    }
-    Some((tensors.map(|t| t.data.cast::<f32>()), numel))
+    let bufs = CheckedBuffers::new(&views.map(|view| *view))?;
+    let shared = (0..views.len()).any(|i| (0..i).any(|j| bufs.overlap(i, j)));
+    (bufs.numel() >= MIN_NUMEL && !shared).then_some(bufs)
 }
 
 /// Buffer 0 param, 1 grad, 2 exp_avg, 3 exp_avg_sq; scalar theo thứ tự của

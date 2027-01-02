@@ -13,6 +13,8 @@
 use crate::ffi::{MllStatus, MllTensor};
 use core::ffi::c_void;
 
+// SAFETY: chữ ký chép theo khai báo `MLL_API` trong `csrc/`; điều kiện của từng lời gọi do nơi gọi
+// bảo đảm.
 unsafe extern "C" {
     // ---- csrc/ref và csrc/fast: matmul, binary, scale_axpy, cast ----
 
@@ -939,6 +941,21 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
+    // ---- csrc/fast/relu_bwd ----
+
+    pub fn mll_relu_backward_avx2_workspace(
+        grad_x: *const MllTensor,
+        grad_out: *const MllTensor,
+        x: *const MllTensor,
+    ) -> usize;
+    pub fn mll_relu_backward_avx2(
+        grad_x: *const MllTensor,
+        grad_out: *const MllTensor,
+        x: *const MllTensor,
+        ws: *mut c_void,
+        ws_bytes: usize,
+    ) -> MllStatus;
+
     // ---- csrc/backward/cross_entropy_backward ----
 
     pub fn mll_cross_entropy_backward_workspace(
@@ -948,6 +965,23 @@ unsafe extern "C" {
         target: *const MllTensor,
     ) -> usize;
     pub fn mll_cross_entropy_backward(
+        grad_logits: *const MllTensor,
+        grad_out: *const MllTensor,
+        logits: *const MllTensor,
+        target: *const MllTensor,
+        ws: *mut c_void,
+        ws_bytes: usize,
+    ) -> MllStatus;
+
+    // ---- csrc/fast/cross_entropy_bwd ----
+
+    pub fn mll_cross_entropy_backward_avx2_workspace(
+        grad_logits: *const MllTensor,
+        grad_out: *const MllTensor,
+        logits: *const MllTensor,
+        target: *const MllTensor,
+    ) -> usize;
+    pub fn mll_cross_entropy_backward_avx2(
         grad_logits: *const MllTensor,
         grad_out: *const MllTensor,
         logits: *const MllTensor,
@@ -1055,6 +1089,57 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
+    // ---- csrc/fast/binary_bwd ----
+
+    pub fn mll_add_backward_avx2_workspace(
+        grad_a: *const MllTensor,
+        grad_b: *const MllTensor,
+        grad_out: *const MllTensor,
+        a: *const MllTensor,
+        b: *const MllTensor,
+    ) -> usize;
+    pub fn mll_add_backward_avx2(
+        grad_a: *const MllTensor,
+        grad_b: *const MllTensor,
+        grad_out: *const MllTensor,
+        a: *const MllTensor,
+        b: *const MllTensor,
+        ws: *mut c_void,
+        ws_bytes: usize,
+    ) -> MllStatus;
+    pub fn mll_sub_backward_avx2_workspace(
+        grad_a: *const MllTensor,
+        grad_b: *const MllTensor,
+        grad_out: *const MllTensor,
+        a: *const MllTensor,
+        b: *const MllTensor,
+    ) -> usize;
+    pub fn mll_sub_backward_avx2(
+        grad_a: *const MllTensor,
+        grad_b: *const MllTensor,
+        grad_out: *const MllTensor,
+        a: *const MllTensor,
+        b: *const MllTensor,
+        ws: *mut c_void,
+        ws_bytes: usize,
+    ) -> MllStatus;
+    pub fn mll_mul_backward_avx2_workspace(
+        grad_a: *const MllTensor,
+        grad_b: *const MllTensor,
+        grad_out: *const MllTensor,
+        a: *const MllTensor,
+        b: *const MllTensor,
+    ) -> usize;
+    pub fn mll_mul_backward_avx2(
+        grad_a: *const MllTensor,
+        grad_b: *const MllTensor,
+        grad_out: *const MllTensor,
+        a: *const MllTensor,
+        b: *const MllTensor,
+        ws: *mut c_void,
+        ws_bytes: usize,
+    ) -> MllStatus;
+
     // ---- csrc/backward/reduce_bwd ----
 
     pub fn mll_sum_backward_workspace(
@@ -1143,6 +1228,21 @@ unsafe extern "C" {
         ws_bytes: usize,
     ) -> MllStatus;
 
+    // ---- csrc/fast/gelu_bwd ----
+
+    pub fn mll_gelu_backward_avx2_workspace(
+        grad_x: *const MllTensor,
+        grad_out: *const MllTensor,
+        x: *const MllTensor,
+    ) -> usize;
+    pub fn mll_gelu_backward_avx2(
+        grad_x: *const MllTensor,
+        grad_out: *const MllTensor,
+        x: *const MllTensor,
+        ws: *mut c_void,
+        ws_bytes: usize,
+    ) -> MllStatus;
+
     // ---- csrc/backward/masked_fill_bwd ----
 
     pub fn mll_masked_fill_backward_workspace(
@@ -1192,6 +1292,31 @@ unsafe extern "C" {
         eps: f64,
     ) -> usize;
     pub fn mll_layernorm_backward(
+        grad_x: *const MllTensor,
+        grad_weight: *const MllTensor,
+        grad_bias: *const MllTensor,
+        grad_out: *const MllTensor,
+        x: *const MllTensor,
+        weight: *const MllTensor,
+        bias: *const MllTensor,
+        eps: f64,
+        ws: *mut c_void,
+        ws_bytes: usize,
+    ) -> MllStatus;
+
+    // ---- csrc/fast/layernorm_bwd ----
+
+    pub fn mll_layernorm_backward_avx2_workspace(
+        grad_x: *const MllTensor,
+        grad_weight: *const MllTensor,
+        grad_bias: *const MllTensor,
+        grad_out: *const MllTensor,
+        x: *const MllTensor,
+        weight: *const MllTensor,
+        bias: *const MllTensor,
+        eps: f64,
+    ) -> usize;
+    pub fn mll_layernorm_backward_avx2(
         grad_x: *const MllTensor,
         grad_weight: *const MllTensor,
         grad_bias: *const MllTensor,
@@ -1266,6 +1391,7 @@ unsafe extern "C" {
 }
 
 // ---- Làn gpu (csrc/gpu), chỉ khi build tìm thấy libvulkan ----
+// SAFETY: chữ ký chép theo khai báo trong `csrc/gpu`; điều kiện của từng lời gọi do nơi gọi bảo đảm.
 #[cfg(mll_vulkan)]
 unsafe extern "C" {
     pub fn mll_vk_ctx_size() -> usize;

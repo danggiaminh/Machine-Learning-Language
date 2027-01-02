@@ -373,6 +373,48 @@ const NONFINITE_CONTROL: &str = r#"train TinyLM on Corpus {
 }
 "#;
 
+// Chỉ grad của w (khai báo đầu) không hữu hạn; grad của v (khai báo cuối) là 1.
+const NONFINITE_FIRST: &str = r#"train TinyLM on Corpus {
+    can_fail: true
+    memory: TrainMemory {
+        budget: 1 GiB
+        loss_scale: 2.0
+    }
+    optimizer: AdamW {
+        lr: 0.5
+        weight_decay: 0.0
+    }
+    w: f32[2, 2]
+    v: f32[2, 2]
+    z = w - w
+    q = w / z
+    r = q + v
+    s = sum(r)
+    backward(s)
+}
+"#;
+
+// Đối chứng của NONFINITE_FIRST: mọi grad hữu hạn.
+const NONFINITE_FIRST_CONTROL: &str = r#"train TinyLM on Corpus {
+    can_fail: true
+    memory: TrainMemory {
+        budget: 1 GiB
+        loss_scale: 2.0
+    }
+    optimizer: AdamW {
+        lr: 0.5
+        weight_decay: 0.0
+    }
+    w: f32[2, 2]
+    v: f32[2, 2]
+    z = w + w
+    q = w / z
+    r = q + v
+    s = sum(r)
+    backward(s)
+}
+"#;
+
 // Dataset tok: input = tok[..4], target = tok[1..]. Chỉ input đi vào loss; idx là
 // i32; u chỉ được đọc bởi silu ngoài đường tới loss nên không nhận grad.
 const IDX_TOK: &str = r#"dataset CorpusDS {
@@ -746,6 +788,26 @@ fn non_finite_gradients_skip_the_update_and_keep_the_params() {
     let (ok, ok_out, ok_err) = run_in(&dir, "ok.mll", NONFINITE_CONTROL, &[], &[]);
     assert_eq!(ok, 0, "stdout={ok_out:?} stderr={ok_err:?}");
     assert!(!ok_out.contains("update skipped"), "{ok_out:?}");
+}
+
+#[test]
+fn a_finite_last_gradient_does_not_hide_a_non_finite_first_one() {
+    // Cờ không hữu hạn phải gộp qua mọi tham số, không lấy của tham số cuối.
+    let dir = CaseDir::new("nonfinite_first");
+    let (code, stdout, stderr) = run_in(&dir, "p.mll", NONFINITE_FIRST, &[], &[]);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    for line in [
+        "grad v: [1.0 1.0; 1.0 1.0]",
+        "step 1: update skipped: non-finite gradients",
+        "param w: [1.0 2.0; 3.0 4.0]",
+        "param v: [1.0 2.0; 3.0 4.0]",
+    ] {
+        assert!(stdout.contains(line), "thiếu {line:?}: {stdout:?}");
+    }
+    let (ok, ok_out, ok_err) = run_in(&dir, "ok.mll", NONFINITE_FIRST_CONTROL, &[], &[]);
+    assert_eq!(ok, 0, "stdout={ok_out:?} stderr={ok_err:?}");
+    assert!(!ok_out.contains("update skipped"), "{ok_out:?}");
+    assert!(ok_out.contains("param v: [0.5 1.5; 2.5 3.5]"), "{ok_out:?}");
 }
 
 #[test]

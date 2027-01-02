@@ -784,6 +784,146 @@ fn sample_after_sequence_reads_the_values_left_by_the_loop() {
     }
 }
 
+/// Mô hình đếm token cho `KvCache`: wte đơn vị, w_out là hoán vị vòng, `zero` cho Q = K = 0
+/// nên attention chia đều, y là tần suất của mọi token đã vào cache. `tilt` = 0.55·I.
+fn write_hist(dir: &CaseDir) {
+    let eye_times = |scale: f32| -> Vec<f32> {
+        (0..64)
+            .map(|i| if i / 8 == i % 8 { scale } else { 0.0 })
+            .collect()
+    };
+    let mut tensors = chain_weights();
+    tensors.push(f32_tensor("zero", &[8, 8], &[0.0; 64]));
+    tensors.push(f32_tensor("tilt", &[8, 8], &eye_times(0.55)));
+    tensors.extend(rows_weights("lg", 1));
+    write_ckpt(dir, "hist.ckpt", &tensors);
+    write_ckpt(dir, "rows.ckpt", &rows_weights("lg", 1));
+}
+
+/// Chương trình trên `hist.ckpt`: `top` trước `sequence` (phải gán `nudge`), V của mọi token
+/// là `x + nudge`, `stop` cuối thân, `after` sau `sequence`.
+fn hist_src(top: &str, steps: usize, stop: &str, after: &str) -> String {
+    format!(
+        "infer M {{\n    can_fail: true\n    input prompt: i64[seq <= 96]\n    output tokens: i64[gen <= 64]\n    wte: f32[8, 8]\n    w_out: f32[8, 8]\n    zero: f32[8, 8]\n    tilt: f32[8, 8]\n    lg: f32[1, 8]\n    load_checkpoint(\"hist.ckpt\", wte, w_out, zero, tilt, lg)\n{top}    sequence s from prompt {{\n        kv: KvCache {{ heads: 1, head_dim: 8, max_tokens: 128 }}\n        repeat {steps} times {{\n            x = embedding(s.last, wte)\n            k = x @ zero\n            v = x + nudge\n            kv.append(keep k, keep v)\n            y = attend(k, kv, 1.0)\n            logits = y @ w_out\n            next = argmax(logits)\n            tokens.append(keep next)\n{stop}        }}\n    }}\n{after}}}\n"
+    )
+}
+
+/// Token mong đợi của mô hình đếm, tính bằng số nguyên, không qua `mll`: điểm của t là
+/// 20·(số lần t đã vào cache), cộng 11·n cho token `tilted` (0.55 = 11/20); token sinh ra
+/// là (t điểm cao nhất + 1) mod 8. Ca hòa điểm cao nhất bị chối để kỳ vọng xác định.
+fn hist_tokens(prompt: &[i64], steps: usize, tilted: i64) -> Vec<i64> {
+    let mut seen = prompt.to_vec();
+    let mut out = Vec::new();
+    for _ in 0..steps {
+        let score: Vec<usize> = (0..8)
+            .map(|t| {
+                let count = seen.iter().filter(|&&token| token == t).count();
+                20 * count + if tilted == t { 11 * seen.len() } else { 0 }
+            })
+            .collect();
+        let best = *score.iter().max().expect("8 điểm");
+        let winners: Vec<usize> = (0..8).filter(|&t| score[t] == best).collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "hòa điểm: {prompt:?} {tilted:?} {score:?}"
+        );
+        let next = (winners[0] as i64 + 1) % 8;
+        out.push(next);
+        seen.push(next);
+    }
+    out
+}
+
+/// Prompt từ 3 token (nạp prompt theo khối) với số bước của nó; ca cuối cần hai khối.
+fn hist_cases() -> Vec<(Vec<i64>, usize)> {
+    // 70 token thành hai khối 35 hàng: khối đầu nghiêng về 5, khối hai toàn 2, và mode của
+    // cả prompt là 2, nên mất khối nào hay `nudge` của khối nào cũng đổi token.
+    let mut long = vec![5_i64; 34];
+    long.extend([2; 36]);
+    vec![
+        (vec![4, 4, 1], 2),
+        (vec![2, 2, 2, 5, 6, 7], 3),
+        (vec![2, 2, 2, 2, 2, 2, 5], 4),
+        (long, 4),
+    ]
+}
+
+/// Chạy `src` ở cả hai tuyến, kiểm token và số token trong cache; trả hai stdout.
+fn run_hist(dir: &CaseDir, src: &str, prompt: &[i64], want: &[i64]) -> Vec<String> {
+    ["ref", "fast"]
+        .into_iter()
+        .map(|lane| {
+            let env = [("MLL_KERNEL_PATH", lane)];
+            let (code, stdout, stderr) = run_decode(dir, "hist.mll", src, prompt, &env);
+            assert_eq!(code, 0, "{lane}: {src}\n{stdout:?} {stderr:?}");
+            let got = bracket_ints(&stdout, "tokens: [");
+            assert_eq!(got, want, "{lane} {prompt:?}: {stdout:?}");
+            let held = prompt.len() + want.len() - 1;
+            let cache = format!("s: prompt {} tokens, cache {held}/128 tokens", prompt.len());
+            assert!(stdout.contains(&cache), "{lane} {cache}: {stdout:?}");
+            stdout
+        })
+        .collect()
+}
+
+/// `sample` trước `sequence` cùng `KvCache` và prompt từ 3 token: giá trị bằng chương trình
+/// không có sequence, và đã có trong V của mọi token prompt (token khớp phép đếm).
+#[test]
+fn sample_before_sequence_with_kv_cache_feeds_every_prompt_token() {
+    let dir = CaseDir::new("top_sample_kv");
+    write_hist(&dir);
+    let mut seen = Vec::new();
+    for seed in 1..=6 {
+        let want = plain_sample(&dir, "1.0", 0, seed);
+        let top =
+            format!("    first = sample(lg, 1.0, 0, {seed})\n    nudge = embedding(first, tilt)\n");
+        for (prompt, steps) in hist_cases() {
+            let src = hist_src(&top, steps, "", "");
+            let tokens = hist_tokens(&prompt, steps, want[0]);
+            for stdout in run_hist(&dir, &src, &prompt, &tokens) {
+                let got = snapshot_ints(&stdout, "first = sample(");
+                assert_eq!(got, want, "seed {seed} {prompt:?}: {stdout:?}");
+            }
+        }
+        seen.extend(want);
+    }
+    // Đối chứng độ nhạy: các seed không ra cùng một chỉ số.
+    seen.sort_unstable();
+    seen.dedup();
+    assert!(seen.len() > 2, "{seen:?}");
+}
+
+/// `sample` sau `sequence` cùng `KvCache` và prompt từ 3 token chạy với seed nguồn và đọc
+/// giá trị của bước cuối, dù đủ bước hay dừng sớm.
+#[test]
+fn sample_after_sequence_with_kv_cache_matches_the_program_without_sequence() {
+    let dir = CaseDir::new("after_sample_kv");
+    write_hist(&dir);
+    for (temp, k, seed) in [("1.0", 0, 1), ("1.0", 0, 4), ("0.7", 3, 3), ("1.0", 1, 7)] {
+        let want = plain_sample(&dir, temp, k, seed);
+        let after = format!(
+            "    extra = sample(lg, {temp}, {k}, {seed})\n    end = sample(logits, 1.0, 1, 5)\n"
+        );
+        // `logits` khai trước vòng để còn đọc được sau vòng; `first` là argmax của L, tức 6.
+        let top = "    logits = silu(lg)\n    first = sample(lg, 1.0, 1, 7)\n    nudge = embedding(first, tilt)\n";
+        for (prompt, steps) in hist_cases() {
+            let tokens = hist_tokens(&prompt, steps, 6);
+            let stop = format!("            stop when next == {}\n", tokens[0]);
+            for (stop, tokens) in [("", &tokens[..]), (stop.as_str(), &tokens[..1])] {
+                let src = hist_src(top, steps, stop, &after);
+                for stdout in run_hist(&dir, &src, &prompt, tokens) {
+                    let got = snapshot_ints(&stdout, "extra = sample(");
+                    assert_eq!(got, want, "{after} {prompt:?}: {stdout:?}");
+                    // Đoạn sau vòng đọc `logits` của bước cuối.
+                    let end = snapshot_ints(&stdout, "end = sample(");
+                    assert_eq!(end, tokens[tokens.len() - 1..], "{prompt:?}: {stdout:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn top_k_one_still_validates_temperature() {
     let dir = CaseDir::new("temp_k1");

@@ -12,14 +12,15 @@ use crate::dispatch::TensorBinding;
 
 #[cfg(any(feature = "jit-cranelift", feature = "jit-llvm"))]
 mod backends {
-    use std::ffi::c_void;
     use std::ptr;
 
-    use super::super::adamw::try_adamw_step;
-    use super::super::{CodegenMode, Node, Program, compile, run_kernel};
-    use crate::dispatch::dispatch_adamw_step_checked;
-    use crate::ffi::{MLL_MAX_DIMS, MllTensor};
+    use super::super::adamw::try_step;
+    use super::super::call::{CheckedBuffers, Kernel, run_kernel};
+    use super::super::{CodegenMode, Node, Program};
+    use crate::optim::{AdamwParams, AdamwTensors, adamw_step};
+    use crate::region::{AlignedArena, ArenaMut, CallEnv};
     use crate::thread_pool::ThreadPool;
+    use mll_core::dtype::DType;
     use mll_core::plan::KernelPath;
 
     fn modes() -> Vec<CodegenMode> {
@@ -128,12 +129,35 @@ mod backends {
         scalars: &[f32],
         pool: Option<&ThreadPool>,
     ) {
-        let kernel = compile(mode, program).expect("backend phải dịch được");
-        let ptrs: Vec<*mut f32> = data.iter_mut().map(|v| v.as_mut_ptr()).collect();
-        let bufs: Vec<*mut f32> = at.iter().map(|&k| ptrs[k]).collect();
+        let kernel = Kernel::compile(mode, program).expect("backend phải dịch được");
         let n = data[0].len();
-        // SAFETY: mỗi buffer đủ `n` phần tử; hai chỉ số trùng trỏ đúng một vector.
-        unsafe { run_kernel(kernel, &bufs, scalars, n, pool) };
+        // Mỗi vector một lát của arena, căn 64 byte.
+        let slot = (n * 4).next_multiple_of(64);
+        let mut memory = AlignedArena::zeroed(slot * data.len(), 64).expect("cấp được");
+        for (lane, values) in memory.chunks_exact_mut(slot).zip(data.iter()) {
+            for (b, v) in lane.as_chunks_mut().0.iter_mut().zip(values) {
+                *b = v.to_ne_bytes();
+            }
+        }
+        {
+            let arena = ArenaMut::new(&mut memory);
+            let views: Vec<_> = at
+                .iter()
+                .map(|&k| {
+                    let (offset, size) = ((k * slot) as u64, (n * 4) as u64);
+                    arena
+                        .view("t", offset, size, DType::F32.code(), &[n as i64], &[1])
+                        .expect("view hợp lệ")
+                })
+                .collect();
+            let bufs = CheckedBuffers::new(&views).expect("rời nhau hoặc trùng đúng");
+            assert!(run_kernel(&kernel, &bufs, scalars, pool));
+        }
+        for (lane, values) in memory.chunks_exact(slot).zip(data.iter_mut()) {
+            for (&b, v) in lane.as_chunks().0.iter().zip(values) {
+                *v = f32::from_ne_bytes(b);
+            }
+        }
     }
 
     #[test]
@@ -160,17 +184,38 @@ mod backends {
         }
     }
 
-    fn descriptor(data: &mut [f32]) -> MllTensor {
-        let mut shape = [0i64; MLL_MAX_DIMS];
-        let mut stride = [0i64; MLL_MAX_DIMS];
-        shape[0] = data.len() as i64;
-        stride[0] = 1;
-        MllTensor {
-            data: data.as_mut_ptr().cast::<c_void>(),
-            dtype: 2,
-            ndim: 1,
-            shape,
-            stride,
+    fn write_f32(lane: &mut [u8], values: &[f32]) {
+        for (b, v) in lane.as_chunks_mut().0.iter_mut().zip(values) {
+            *b = v.to_ne_bytes();
+        }
+    }
+
+    fn read_f32(lane: &[u8]) -> Vec<f32> {
+        lane.as_chunks()
+            .0
+            .iter()
+            .map(|&b| f32::from_ne_bytes(b))
+            .collect()
+    }
+
+    /// Bốn view `[n]` f32 liền ở các ô `at` (param, grad, m, v), mỗi ô dài `slot` byte.
+    fn adamw_views<'v>(
+        arena: &'v ArenaMut<'_>,
+        n: usize,
+        slot: usize,
+        at: [usize; 4],
+    ) -> AdamwTensors<'v> {
+        let [param, grad, exp_avg, exp_avg_sq] = at.map(|k| {
+            let (offset, size) = ((k * slot) as u64, (n * 4) as u64);
+            arena
+                .view("t", offset, size, DType::F32.code(), &[n as i64], &[1])
+                .expect("view hợp lệ")
+        });
+        AdamwTensors {
+            param,
+            grad,
+            exp_avg,
+            exp_avg_sq,
         }
     }
 
@@ -179,95 +224,168 @@ mod backends {
         if crate::cpu_features::check_fast_cpu().is_err() {
             return;
         }
-        let n = 4096 + 7;
-        let (lr, beta1, beta2, decay, eps) = (3.0e-4, 0.9, 0.999, 0.01, 1.0e-8);
+        let n = 4096usize + 7;
+        let bytes = n * 4;
+        let slot = bytes.next_multiple_of(64);
+        let params = |step, beta1| AdamwParams {
+            step,
+            lr: 3.0e-4,
+            beta1,
+            beta2: 0.999,
+            weight_decay: 0.01,
+            eps: 1.0e-8,
+        };
         for mode in modes() {
-            let mut p = values(n, 1);
-            let mut m = values(n, 3);
-            let mut v: Vec<f32> = values(n, 4).iter().map(|x| x.abs()).collect();
-            let (mut p2, mut m2, mut v2) = (p.clone(), m.clone(), v.clone());
+            // Ô 0 là grad chung; 1..=3 là param, m, v của kernel C, 4..=6 của mã sinh ra.
+            let mut memory = AlignedArena::zeroed(7 * slot, 64).expect("cấp được");
+            let positive: Vec<f32> = values(n, 4).iter().map(|x| x.abs()).collect();
+            for (k, init) in [values(n, 1), values(n, 3), positive].iter().enumerate() {
+                write_f32(&mut memory[(k + 1) * slot..], init);
+                write_f32(&mut memory[(k + 4) * slot..], init);
+            }
             for step in [0i64, 1, 2, 100, 100_000] {
-                let mut g = values(n, 10 + step as u64);
-                let (mut dp, mut dg) = (descriptor(&mut p), descriptor(&mut g));
-                let (mut dm, mut dv) = (descriptor(&mut m), descriptor(&mut v));
-                // SAFETY: bốn vector rời nhau, sống suốt lời gọi.
-                unsafe {
-                    dispatch_adamw_step_checked(
-                        &dp,
-                        &dg,
-                        &dm,
-                        &dv,
-                        step,
-                        lr,
-                        beta1,
-                        beta2,
-                        decay,
-                        eps,
-                        KernelPath::Fast,
-                        &[],
-                        ptr::null_mut(),
-                        0,
-                    )
-                    .expect("kernel C");
+                write_f32(&mut memory, &values(n, 10 + step as u64));
+                {
+                    let arena = ArenaMut::new(&mut memory);
+                    let mut env = CallEnv::new(KernelPath::Fast, &[], &mut []).expect("đủ cờ CPU");
+                    let tensors = adamw_views(&arena, n, slot, [1, 0, 2, 3]);
+                    adamw_step(&mut env, CodegenMode::Off, &tensors, &params(step, 0.9))
+                        .expect("kernel C");
+                    let tensors = adamw_views(&arena, n, slot, [4, 0, 5, 6]);
+                    let ran = try_step(mode, KernelPath::Fast, &tensors, &params(step, 0.9), &[]);
+                    assert!(ran, "{mode:?} bước {step}");
                 }
-                (dp, dg) = (descriptor(&mut p2), descriptor(&mut g));
-                (dm, dv) = (descriptor(&mut m2), descriptor(&mut v2));
-                // SAFETY: như trên.
-                let ran = unsafe {
-                    try_adamw_step(
-                        mode,
-                        KernelPath::Fast,
-                        &dp,
-                        &dg,
-                        &dm,
-                        &dv,
-                        step,
-                        lr,
-                        beta1,
-                        beta2,
-                        decay,
-                        eps,
-                        &[],
-                    )
-                };
-                assert!(ran, "{mode:?} bước {step}");
-                assert_eq!(same_bits(&p, &p2), None, "{mode:?} param bước {step}");
-                assert_eq!(same_bits(&m, &m2), None, "{mode:?} m bước {step}");
-                assert_eq!(same_bits(&v, &v2), None, "{mode:?} v bước {step}");
+                for (k, what) in [(1, "param"), (2, "m"), (3, "v")] {
+                    let want = read_f32(&memory[k * slot..][..bytes]);
+                    let got = read_f32(&memory[(k + 3) * slot..][..bytes]);
+                    assert_eq!(same_bits(&want, &got), None, "{mode:?} {what} bước {step}");
+                }
             }
             // Điều kiện không đạt thì trả false và không ghi byte nào.
-            let mut g = values(n, 5);
-            let (dp, dg) = (descriptor(&mut p2), descriptor(&mut g));
-            let (dm, dv) = (descriptor(&mut m2), descriptor(&mut v2));
-            let before = p2.clone();
-            for (mode, path, grad, step, beta) in [
-                (CodegenMode::Off, KernelPath::Fast, &dg, 1, beta1),
-                (mode, KernelPath::Ref, &dg, 1, beta1),
-                (mode, KernelPath::Fast, &dm, 1, beta1),
-                (mode, KernelPath::Fast, &dg, -1, beta1),
-                (mode, KernelPath::Fast, &dg, 1, 1.0),
+            write_f32(&mut memory, &values(n, 5));
+            let before = memory.to_vec();
+            for (mode, path, grad, step, beta1) in [
+                (CodegenMode::Off, KernelPath::Fast, 0, 1, 0.9),
+                (mode, KernelPath::Ref, 0, 1, 0.9),
+                (mode, KernelPath::Fast, 5, 1, 0.9),
+                (mode, KernelPath::Fast, 0, -1, 0.9),
+                (mode, KernelPath::Fast, 0, 1, 1.0),
             ] {
-                // SAFETY: như trên.
-                let ran = unsafe {
-                    try_adamw_step(
-                        mode,
-                        path,
-                        &dp,
-                        grad,
-                        &dm,
-                        &dv,
-                        step,
-                        lr,
-                        beta,
-                        beta2,
-                        decay,
-                        eps,
-                        &[],
-                    )
-                };
-                assert!(!ran);
+                let arena = ArenaMut::new(&mut memory);
+                let tensors = adamw_views(&arena, n, slot, [4, grad, 5, 6]);
+                assert!(!try_step(mode, path, &tensors, &params(step, beta1), &[]));
             }
-            assert_eq!(same_bits(&before, &p2), None);
+            assert!(memory[..] == before[..], "{mode:?}");
+        }
+    }
+
+    /// Đường gộp chỉ nhận bốn view f32 liền, cùng shape, đủ lớn, đôi một rời nhau.
+    #[test]
+    fn adamw_runs_only_on_equal_dense_disjoint_views() {
+        if crate::cpu_features::check_fast_cpu().is_err() {
+            return;
+        }
+        let params = AdamwParams {
+            step: 3,
+            lr: 1.0e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            weight_decay: 0.01,
+            eps: 1.0e-8,
+        };
+        let n = 4096i64;
+        let bytes = 4 * n as u64;
+        for mode in modes() {
+            let run = |grad: (u64, DType, &[i64], &[i64]), n: i64| {
+                let mut memory = AlignedArena::zeroed(5 * bytes as usize, 64).expect("cấp được");
+                memory.as_chunks_mut().0.fill(1.5f32.to_ne_bytes());
+                let before = memory.to_vec();
+                let ran = {
+                    let arena = ArenaMut::new(&mut memory);
+                    let view = |offset, dtype: DType, shape: &[i64], stride: &[i64]| {
+                        let size = 5 * bytes - offset;
+                        arena
+                            .view("t", offset, size, dtype.code(), shape, stride)
+                            .expect("view hợp lệ")
+                    };
+                    let flat = |offset| view(offset, DType::F32, &[n], &[1]);
+                    let tensors = AdamwTensors {
+                        param: flat(0),
+                        grad: view(grad.0, grad.1, grad.2, grad.3),
+                        exp_avg: flat(bytes),
+                        exp_avg_sq: flat(2 * bytes),
+                    };
+                    try_step(mode, KernelPath::Fast, &tensors, &params, &[])
+                };
+                (ran, memory[..] != before[..])
+            };
+            let (f32, free) = (DType::F32, 3 * bytes);
+            assert_eq!(run((free, f32, &[n], &[1]), n), (true, true), "{mode:?}");
+            for (what, grad, n) in [
+                ("trùng m", (bytes, f32, &[n][..], &[1][..]), n),
+                ("chồng một phần", (bytes - 4, f32, &[n], &[1]), n),
+                ("khác dtype", (free, DType::I32, &[n], &[1]), n),
+                ("khác shape", (free, f32, &[64, n / 64], &[n / 64, 1]), n),
+                ("ngắn", (free, f32, &[n - 1], &[1]), n),
+                ("stride hở", (free, f32, &[n], &[2]), n),
+                ("quá nhỏ", (free, f32, &[n - 1], &[1]), n - 1),
+            ] {
+                assert_eq!(run(grad, n), (false, false), "{mode:?} {what}");
+            }
+        }
+    }
+
+    /// Toán hạng hỏng bị chối ngay lúc dựng view, nên không tới được mã sinh ra; descriptor nằm
+    /// trong vùng cấm thì mã sinh ra từ chối. Cả hai trước khi chạm byte nào.
+    #[test]
+    fn adamw_refuses_malformed_operands_and_descriptors_in_forbidden_memory() {
+        if crate::cpu_features::check_fast_cpu().is_err() {
+            return;
+        }
+        let n = 4096usize;
+        let slot = n * 4;
+        let params = AdamwParams {
+            step: 1,
+            lr: 1.0e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            weight_decay: 0.01,
+            eps: 1.0e-8,
+        };
+        let mut memory = AlignedArena::zeroed(5 * slot, 64).expect("cấp được");
+        for k in 0..5 {
+            write_f32(&mut memory[k * slot..], &values(n, 1 + k as u64));
+        }
+        let before = memory.to_vec();
+        {
+            let arena = ArenaMut::new(&mut memory);
+            let (start, rest, f32) = (3 * slot as u64, 2 * slot as u64, DType::F32.code());
+            let len = [n as i64];
+            for (what, offset, dtype, shape, stride) in [
+                ("lệch căn", start + 2, f32, &len[..], &[1i64][..]),
+                ("stride thiếu hạng", start, f32, &len, &[]),
+                ("hạng quá lớn", start, f32, &[1; 99], &[1; 99]),
+                ("shape âm", start, f32, &[-1], &[1]),
+                ("dtype lạ", start, 99, &len, &[1]),
+                ("vượt arena", 4 * slot as u64 + 4, f32, &len, &[1]),
+            ] {
+                let size = rest.min(5 * slot as u64 - offset);
+                let view = arena.view("t", offset, size, dtype, shape, stride);
+                assert!(view.is_err(), "{what}");
+            }
+            for mode in modes() {
+                let tensors = adamw_views(&arena, n, slot, [0, 3, 1, 2]);
+                let cell = [(ptr::from_ref(tensors.grad.desc()).addr(), 1)];
+                let ran = try_step(mode, KernelPath::Fast, &tensors, &params, &cell);
+                assert!(!ran, "{mode:?}");
+            }
+        }
+        assert!(memory[..] == before[..]);
+        // Cùng toán hạng, không có vùng cấm thì chạy.
+        for mode in modes() {
+            let arena = ArenaMut::new(&mut memory);
+            let tensors = adamw_views(&arena, n, slot, [0, 3, 1, 2]);
+            assert!(try_step(mode, KernelPath::Fast, &tensors, &params, &[]));
         }
     }
 }

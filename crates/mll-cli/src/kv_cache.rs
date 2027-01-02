@@ -459,42 +459,32 @@ impl<'p> CacheFeed<'p> {
     }
 
     /// Đặt mọi mục bảng trang thành chưa gán và chỉ số sequence, một lần trước
-    /// token đầu.
-    ///
-    /// # Safety
-    /// `base` trỏ arena step mà `slot` của [`CacheFeed::new`] đã kiểm offset trên
-    /// đó; không op nào chạy đồng thời.
-    pub(crate) unsafe fn reset(&self, base: *mut u8) {
-        // SAFETY: mọi offset cùng cỡ của nó nằm trong arena (điều kiện của hàm).
-        unsafe {
-            for &table in &self.tables {
-                for entry in 0..self.pages as usize {
-                    put(base, table + entry * 4, -1);
-                }
+    /// token đầu. `arena` là arena step mà `slot` của [`CacheFeed::new`] đã kiểm offset
+    /// trên đó, ở đây và ở các hàm dưới.
+    pub(crate) fn reset(&self, arena: &mut [u8]) {
+        for &table in &self.tables {
+            for entry in 0..self.pages as usize {
+                put(arena, table + entry * 4, -1);
             }
-            put(base, self.seq_index, to_i32(self.handle.slot()));
-            if let Some(block) = &self.block {
-                for row in 0..block.rows {
-                    put(base, block.seq_index + row * 4, to_i32(self.handle.slot()));
-                }
+        }
+        put(arena, self.seq_index, to_i32(self.handle.slot()));
+        if let Some(block) = &self.block {
+            for row in 0..block.rows {
+                put(arena, block.seq_index + row * 4, to_i32(self.handle.slot()));
             }
         }
     }
 
     /// Lấy slot của token kế tiếp và ghi trang mới vào mọi bảng; trả vị trí của nó.
-    ///
-    /// # Safety
-    /// Như [`CacheFeed::reset`].
-    unsafe fn take_slot(&mut self, base: *mut u8) -> Result<u32, DriverFailure> {
+    fn take_slot(&mut self, arena: &mut [u8]) -> Result<u32, DriverFailure> {
         let slot = self.pool.grow(self.handle).map_err(paged_failure)?;
         self.held += 1;
         if slot.offset == 0 {
             let entry = (slot.position / self.page_tokens) as usize * 4;
             let mut page = slot.page.0;
             for &table in &self.tables {
-                // SAFETY: như `reset`; `position / page_tokens < M` vì pool chỉ cấp
-                // trong cận đã giữ chỗ.
-                unsafe { put(base, table + entry, to_i32(page)) };
+                // `position / page_tokens < M` vì pool chỉ cấp trong cận đã giữ chỗ.
+                put(arena, table + entry, to_i32(page));
                 page = page.saturating_add(self.pages);
             }
         }
@@ -503,30 +493,23 @@ impl<'p> CacheFeed<'p> {
 
     /// Nhận chỗ cho các token của một khối bắt đầu ở vị trí `at`; token đã có chỗ
     /// giữ nguyên chỗ đó. Chỉ gọi khi `new` nhận `block`.
-    ///
-    /// # Safety
-    /// Như [`CacheFeed::reset`].
-    pub(crate) unsafe fn advance_block(
+    pub(crate) fn advance_block(
         &mut self,
-        base: *mut u8,
+        arena: &mut [u8],
         at: usize,
     ) -> Result<(), DriverFailure> {
         let rows = self.block.as_ref().map_or(0, |b| b.rows);
         while self.held < at + rows {
-            // SAFETY: điều kiện của hàm.
-            unsafe { self.take_slot(base)? };
+            self.take_slot(arena)?;
         }
         let Some(block) = &self.block else {
             return Ok(());
         };
         for row in 0..rows {
             let position = to_i32(u32::try_from(at + row).unwrap_or(u32::MAX));
-            // SAFETY: như `reset`; mỗi ô khối có `rows` phần tử.
-            unsafe {
-                put(base, block.write_pos + row * 4, position);
-                if let Some(ctx_len) = block.ctx_len {
-                    put(base, ctx_len + row * 4, position.saturating_add(1));
-                }
+            put(arena, block.write_pos + row * 4, position);
+            if let Some(ctx_len) = block.ctx_len {
+                put(arena, ctx_len + row * 4, position.saturating_add(1));
             }
         }
         Ok(())
@@ -534,17 +517,11 @@ impl<'p> CacheFeed<'p> {
 
     /// Nhận chỗ cho token kế tiếp; phải gọi đúng một lần trước mỗi bước đưa một
     /// token mới vào thân.
-    ///
-    /// # Safety
-    /// Như [`CacheFeed::reset`].
-    pub(crate) unsafe fn advance(&mut self, base: *mut u8) -> Result<(), DriverFailure> {
-        // SAFETY: điều kiện của hàm.
-        unsafe {
-            let position = self.take_slot(base)?;
-            put(base, self.write_pos, to_i32(position));
-            if let Some(ctx_len) = self.ctx_len {
-                put(base, ctx_len, to_i32(position + 1));
-            }
+    pub(crate) fn advance(&mut self, arena: &mut [u8]) -> Result<(), DriverFailure> {
+        let position = self.take_slot(arena)?;
+        put(arena, self.write_pos, to_i32(position));
+        if let Some(ctx_len) = self.ctx_len {
+            put(arena, ctx_len, to_i32(position + 1));
         }
         Ok(())
     }
@@ -554,9 +531,7 @@ fn to_i32(v: u32) -> i32 {
     i32::try_from(v).unwrap_or(i32::MAX)
 }
 
-/// # Safety
-/// `base + at` trỏ 4 byte ghi được.
-unsafe fn put(base: *mut u8, at: usize, value: i32) {
-    // SAFETY: điều kiện của hàm.
-    unsafe { std::ptr::write_unaligned(base.add(at).cast::<i32>(), value) };
+/// Ghi một mục i32 ở offset byte `at` của arena.
+fn put(arena: &mut [u8], at: usize, value: i32) {
+    arena[at..at + 4].copy_from_slice(&value.to_ne_bytes());
 }

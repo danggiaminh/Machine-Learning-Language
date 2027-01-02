@@ -52,6 +52,7 @@ const _: () = assert!(core::mem::offset_of!(MllTensor, stride) == 80);
 
 /// Khai báo thô các hàm trong `csrc/common/mll_abi.c`.
 pub mod raw {
+    // SAFETY: chữ ký chép theo `csrc/common/mll_abi.c`.
     unsafe extern "C" {
         pub fn mll_abi_version() -> i32;
         pub fn mll_abi_tensor_layout(out: *mut i64);
@@ -84,4 +85,6 @@ pub struct MllVkInfo {
     pub device_name: [u8; 256],
     /// Trần byte của buffer chung; `u64::MAX` khi driver không cho biết.
     pub max_buffer_bytes: u64,
+    /// `MLL_VK_DENORM_*`: lời khai `shaderDenormPreserveFloat32`.
+    pub denorm_preserve_f32: i32,
 }

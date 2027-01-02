@@ -7,6 +7,11 @@
 //! Máy không có GPU dùng được: các ca đúng-sai in `SKIP` kèm lý do và không tính là qua. Đặt
 //! `MLL_REQUIRE_GPU=1` để thiếu GPU là lỗi. Ca đường lỗi chạy ở mọi máy.
 //!
+//! Riêng ca `denormal_inputs` đòi thiết bị giữ số dưới chuẩn: thiết bị khai rõ là không có
+//! `shaderDenormPreserveFloat32` thì ca này in `SKIP` kèm lý do và không tính là qua, kể cả khi có
+//! `MLL_REQUIRE_GPU`. Không hỏi được thiết bị thì ca vẫn chạy.
+//! Đặt `MLL_REQUIRE_GPU_DENORM=1` (máy biết chắc có hỗ trợ) để mọi `SKIP` của ca này là lỗi.
+//!
 //! So sánh: GPU và `ref` cộng theo thứ tự khác nhau (GPU có thể dùng FMA), nên không khớp bit. Mỗi
 //! phần tử được phép lệch `2 · K · 2^-24 · (|A|·|B|)` (chặn sai số chuẩn của tổng K số hạng, cho cả
 //! hai phía), cộng một khoảng nhỏ cho số dưới chuẩn bị GPU đưa về 0.
@@ -591,7 +596,8 @@ fn main() {
             // Chỉ bỏ qua khi máy không có GPU; lane hỏng trên máy có GPU phải làm test đỏ.
             assert!(e.is_absent(), "gpu::init hỏng: {e}");
             assert!(
-                std::env::var_os("MLL_REQUIRE_GPU").is_none(),
+                std::env::var_os("MLL_REQUIRE_GPU").is_none()
+                    && std::env::var_os("MLL_REQUIRE_GPU_DENORM").is_none(),
                 "MLL_REQUIRE_GPU: {e}"
             );
             println!("SKIP gpu_matmul (ca đúng-sai): {e}");
@@ -614,10 +620,30 @@ fn main() {
         ("threshold", case_threshold),
         ("over_buffer_limit", case_over_buffer_limit),
     ];
+    let mut skipped = 0;
     for (name, case) in cases {
+        // `None` (không hỏi được) không bỏ qua: ca chạy và tự đạt hay hỏng.
+        if name == "denormal_inputs" && device.denorm_preserve_f32 == Some(false) {
+            assert!(
+                std::env::var_os("MLL_REQUIRE_GPU_DENORM").is_none(),
+                "MLL_REQUIRE_GPU_DENORM: thiết bị {} không khai shaderDenormPreserveFloat32",
+                device.name
+            );
+            println!(
+                "SKIP {name}: thiết bị {} không khai shaderDenormPreserveFloat32, driver được đưa \
+                 số dưới chuẩn về 0",
+                device.name
+            );
+            skipped += 1;
+            continue;
+        }
         case();
         println!("ok {name}");
         passed += 1;
     }
-    println!("KẾT QUẢ gpu_matmul: {passed} PASS");
+    if skipped == 0 {
+        println!("KẾT QUẢ gpu_matmul: {passed} PASS");
+    } else {
+        println!("KẾT QUẢ gpu_matmul: {passed} PASS, {skipped} SKIP");
+    }
 }

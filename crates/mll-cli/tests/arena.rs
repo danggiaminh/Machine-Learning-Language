@@ -1,12 +1,8 @@
-//! Kiểm thử vùng nhớ căn lề của driver (`crates/mll-cli/src/arena.rs`,:
-//! căn lề hiệu dụng của kế hoạch phải là căn lề thật của vùng).
-//!
-//! mll-cli là crate nhị phân nên module được nạp bằng `#[path]`.
+//! Kiểm thử vùng nhớ căn lề mà driver dùng cho arena step và arena grad
+//! (`mll_backend_cpu::region::AlignedArena`): căn lề hiệu dụng của kế hoạch phải là
+//! căn lề thật của vùng.
 
-#[path = "../src/arena.rs"]
-mod arena;
-
-use arena::AlignedArena;
+use mll_backend_cpu::region::AlignedArena;
 
 /// Địa chỉ đầu đúng căn lề, độ dài đúng, nội dung toàn 0; cả cỡ nhỏ (heap)
 /// lẫn cỡ lớn (vùng ánh xạ riêng của glibc, bắt đầu ở 16 mod 4096).

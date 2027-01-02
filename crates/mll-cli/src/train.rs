@@ -47,11 +47,9 @@
 //!   bỏ. Khi nó khác `optim.step` thì file ghi thêm `optim.data_step` (i64
 //!   0-D) và lần nạp sau bắt đầu từ đó.
 //!
-//! Con trỏ: `step_base` do caller lấy sau lần truy cập trực tiếp cuối vào
-//! arena step; trong vòng lặp mọi đọc ghi arena step (forward, đọc loss,
-//! AdamW, dòng param) đều qua nó. Con trỏ vùng session lấy một lần sau khi
-//! cấp và nạp state, mọi kernel dùng nó; dòng grad và state lưu checkpoint
-//! đọc vùng trực tiếp sau kernel cuối.
+//! Vùng nhớ: arena step và vùng session là hai lát mượn độc quyền của [`Session`];
+//! vùng session tách ở `ws_offset` thành phần grad, m, v và phần workspace. Mỗi pha
+//! dựng view hay lát trên chúng rồi trả lại trước pha sau.
 //!
 //! Checkpoint: tham số được nạp hay lưu là tham số có trong danh
 //! sách tên của lệnh (mọi tham số khi lệnh không có danh sách). State của
@@ -65,26 +63,23 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::fmt::Write as _;
 
-use mll_backend_cpu::codegen::adamw::try_adamw_step;
-use mll_backend_cpu::dispatch::{
-    BackwardChain, TensorBinding, dispatch_adamw_step_checked, dispatch_amp_unscale_check_checked,
-};
-use mll_backend_cpu::ffi::{MLL_MAX_DIMS, MllTensor};
+use mll_backend_cpu::dispatch::TensorBinding;
+use mll_backend_cpu::dispatch::safe::{BackwardChain, backward_chain_workspace};
+use mll_backend_cpu::optim::{AdamwParams, AdamwTensors, adamw_step, unscale_check};
+use mll_backend_cpu::region::{AlignedArena, ArenaMut, CallEnv, ProbeRegion, TensorView, ViewSlot};
 use mll_core::checkpoint::{CheckpointView, select_views};
 use mll_core::codes::{self, consts::D_0406};
 use mll_core::dtype::DType;
 use mll_core::plan::{PlanConfig, RegionBlocks, StepPlan, check_budget};
 use mll_core::schema::OptimizerCfg;
 
-use crate::arena::AlignedArena;
 use crate::{
-    At, BackwardLayout, CheckpointIo, DriverFailure, LoweredProgram, ProbeRegion, backward_layout,
-    backward_report_lines, backward_workspace_bytes, checkpoint_failure, checkpoint_shape,
-    decode_rows_text, driver_failure_from_dispatch, dump_rows_text, elem_size, first_offsets, note,
-    report_rows_cols, unsupported, versions,
+    At, BackwardLayout, CheckpointIo, DriverFailure, LoweredProgram, backward_layout,
+    backward_report_lines, checkpoint_failure, checkpoint_shape, decode_rows_text,
+    driver_failure_from_dispatch, dump_rows_text, elem_size, first_offsets, note, report_rows_cols,
+    unsupported, versions,
 };
 
 /// Tên `t` trong checkpoint.
@@ -151,8 +146,8 @@ pub(crate) struct TrainPlan {
     layout: BackwardLayout,
     params: Vec<ParamSlot>,
     region_len: usize,
+    /// Đầu phần workspace trong vùng session, sau grad, m và v; bội của 64.
     ws_offset: usize,
-    ws_bytes: usize,
     /// Chỉ số trong `params` của tham số có state nạp từ checkpoint (rỗng khi
     /// không có `load_checkpoint`), theo thứ tự `params`.
     load_params: Vec<usize>,
@@ -179,6 +174,11 @@ impl TrainPlan {
     /// Tên các tham số được optimizer cập nhật.
     pub(crate) fn param_names(&self) -> impl Iterator<Item = &str> {
         self.params.iter().map(|p| p.name.as_str())
+    }
+
+    /// Số byte arena grad ở đầu vùng session.
+    fn grad_len(&self) -> Result<usize, DriverFailure> {
+        usize::try_from(self.layout.grad_bytes).map_err(|_| too_large("grad arena"))
     }
 }
 
@@ -209,6 +209,9 @@ pub(crate) struct TrainOutput {
 /// sau tensor người dùng (rỗng khi không lưu state).
 pub(crate) type Save<'a> =
     dyn FnMut(&[u8], Vec<CheckpointView<'_>>) -> Result<String, DriverFailure> + 'a;
+
+/// Một lần forward của plan: `(arena step, with_snapshot)`.
+type Forward<'a> = dyn FnMut(&mut [u8], bool) -> Result<(), DriverFailure> + 'a;
 
 fn probe_failed() -> DriverFailure {
     unsupported("backward workspace probe region cannot be allocated")
@@ -359,11 +362,18 @@ fn fill_session_blocks(
     if check_budget(config, blocks).is_ok() {
         let step = ProbeRegion::new(plan.s_step_bytes).ok_or_else(probe_failed)?;
         let grad = ProbeRegion::new(layout.grad_bytes).ok_or_else(probe_failed)?;
-        // SAFETY: `step` có ít nhất `plan.s_step_bytes` byte, `grad` ít nhất
-        // `layout.grad_bytes` byte, cả hai sống suốt lời gọi; không byte nào
-        // được đọc hay ghi.
-        ws_bytes =
-            unsafe { backward_workspace_bytes(plan, layout, forward, step.base(), grad.base()) }?;
+        ws_bytes = backward_chain_workspace(
+            plan,
+            &layout.graph,
+            &layout.backward,
+            &layout.forward_names,
+            forward,
+            &layout.grad_bindings,
+            &step,
+            &grad,
+            layout.seed_id,
+        )
+        .map_err(driver_failure_from_dispatch)?;
         blocks.scratch_bytes = u64::try_from(ws_bytes).map_err(|_| too_large("workspace"))?;
     }
     Ok(ws_bytes)
@@ -371,7 +381,7 @@ fn fill_session_blocks(
 
 /// Dựng kế hoạch vòng huấn luyện và ghi cỡ vùng session vào `blocks`.
 ///
-/// Dùng đúng `backward_layout` (arena grad) và `backward_workspace_bytes`
+/// Dùng đúng `backward_layout` (arena grad) và `backward_chain_workspace`
 /// (workspace) như đường backward không optimizer. m, v của một tham số
 /// mỗi ô bằng ô grad của nó trong bố trí. Workspace chỉ hỏi khi phần còn lại
 /// đã vừa ngân sách; vượt thì `check_budget` của caller báo R-0110.
@@ -437,7 +447,6 @@ pub(crate) fn plan_session(
         params,
         region_len,
         ws_offset,
-        ws_bytes,
         load_params,
         save_params,
         save_every: lowered.checkpoint_save.as_ref().and_then(|io| io.every),
@@ -580,25 +589,6 @@ fn loss_text(view: &[u8], offset: usize, rows: u64, cols: u64, dtype: DType) -> 
     decode_rows_text(view, offset, rows, cols, dtype)
 }
 
-/// Descriptor liền hàng-chính từ binding, data trỏ `data`.
-fn descriptor(binding: &TensorBinding, data: *mut u8) -> MllTensor {
-    let mut shape = [0i64; MLL_MAX_DIMS];
-    let mut stride = [0i64; MLL_MAX_DIMS];
-    for (slot, &d) in shape.iter_mut().zip(&binding.shape) {
-        *slot = d;
-    }
-    for (slot, &s) in stride.iter_mut().zip(&binding.stride) {
-        *slot = s;
-    }
-    MllTensor {
-        data: data as *mut c_void,
-        dtype: binding.dtype_code,
-        ndim: binding.shape.len() as i32,
-        shape,
-        stride,
-    }
-}
-
 /// Ô loss trong arena step; `rows`, `cols` là số hàng và cột khi in.
 struct LossSlot {
     offset: usize,
@@ -649,7 +639,7 @@ fn session_region(
         )
     })?;
     // m, v khởi tạo 0 (vùng zeroed) và t = 0, trừ khi checkpoint có state:
-    // chép m, v vào ô của tham số trước khi lấy con trỏ vùng.
+    // chép m, v vào ô của tham số.
     // Số bước riêng từng tham số: tham số không có state nạp bắt đầu từ 0.
     let mut data_t0: i64 = 0;
     let mut param_t: Vec<i64> = vec![0; train.params.len()];
@@ -665,170 +655,178 @@ fn session_region(
     Ok((region, param_t, data_t0))
 }
 
-/// Phần không đổi của một lượt [`run`], truyền cho hàm của từng pha. Con trỏ
-/// lấy một lần trước bước đầu; mọi tham chiếu và con trỏ sống suốt lượt chạy.
-struct SessionCtx<'a> {
+/// Các vùng nhớ và phần không đổi của một lượt [`run`], truyền cho hàm của từng pha.
+struct Session<'a> {
     train: &'a TrainPlan,
     plan: &'a StepPlan,
     bindings: &'a [TensorBinding],
-    /// Arena step, dài `arena_len` byte.
-    step_base: *mut c_void,
-    arena_len: usize,
-    /// Vùng session, dài `train.region_len` byte; arena grad ở đầu vùng.
-    region_base: *mut u8,
-    /// Workspace trong vùng session, dài `train.ws_bytes` byte; null khi bằng 0.
-    ws_ptr: *mut c_void,
+    /// Theo thứ tự `train.params`.
+    views: &'a [ParamViews],
+    /// Arena step.
+    arena: &'a mut [u8],
+    /// Vùng session trừ workspace: arena grad ở đầu, rồi m, v của từng tham số.
+    region: &'a mut [u8],
+    /// Workspace ở cuối vùng session, căn 64; rỗng khi không kernel nào cần.
+    ws: &'a mut [u8],
     /// Arena step, pool KV và vùng session.
     forbidden: &'a [(usize, usize)],
-    /// Cờ found_inf trên stack của [`run`], chỉ truy cập qua con trỏ này.
-    found_ptr: *mut f32,
-    /// Descriptor f32 0-D của cờ found_inf.
-    found_desc: MllTensor,
 }
 
-impl SessionCtx<'_> {
-    /// Con trỏ tới `offset` trong vùng session.
-    fn at(&self, offset: usize) -> *mut u8 {
-        // SAFETY: mọi offset của vùng session tính ở `plan_session` nằm
-        // trong `region_len`.
-        unsafe { self.region_base.add(offset) }
-    }
+/// Vị trí đã kiểm của bốn tensor mà pha update cần cho một tham số: `param` trong arena step, ba
+/// ô kia trong vùng session. Kiểm một lần cho cả lượt [`run`]; mỗi bước chỉ gắn vào arena.
+struct ParamViews {
+    param: ViewSlot,
+    grad: ViewSlot,
+    m: ViewSlot,
+    v: ViewSlot,
+}
 
-    /// Con trỏ tới `offset` trong arena step.
-    fn step_at(&self, offset: usize) -> *mut u8 {
-        // SAFETY: offset của tensor trong plan nằm trong arena step.
-        unsafe { (self.step_base as *mut u8).add(offset) }
-    }
+fn param_views(
+    train: &TrainPlan,
+    arena_len: usize,
+    region_len: usize,
+) -> Result<Vec<ParamViews>, DriverFailure> {
+    let views = train.params.iter().map(|p| {
+        let slot = |len: usize, offset: usize| {
+            let b = &p.binding;
+            let (len, offset, size) = (len as u64, offset as u64, p.data_bytes as u64);
+            ViewSlot::new(
+                &b.name,
+                len,
+                offset,
+                size,
+                b.dtype_code,
+                &b.shape,
+                &b.stride,
+            )
+        };
+        Ok(ParamViews {
+            param: slot(arena_len, p.step_offset)?,
+            grad: slot(region_len, p.grad_offset)?,
+            m: slot(region_len, p.m_offset)?,
+            v: slot(region_len, p.v_offset)?,
+        })
+    });
+    views
+        .collect::<Result<_, _>>()
+        .map_err(driver_failure_from_dispatch)
+}
+
+/// View của `binding` trên `bytes` byte từ `offset`.
+fn tensor_view<'v>(
+    arena: &'v ArenaMut<'_>,
+    binding: &TensorBinding,
+    offset: usize,
+    bytes: usize,
+) -> Result<TensorView<'v>, DriverFailure> {
+    arena
+        .view(
+            &binding.name,
+            offset as u64,
+            bytes as u64,
+            binding.dtype_code,
+            &binding.shape,
+            &binding.stride,
+        )
+        .map_err(driver_failure_from_dispatch)
 }
 
 /// Ghi khối tok của bước `k` vào arena step, trước forward.
-///
-/// # Safety
-/// Như [`run`], với `ctx` dựng từ đúng tham số của lượt chạy đó.
-unsafe fn write_tok_blocks(ctx: &SessionCtx<'_>, data_step0: u64, k: u64) {
+fn write_tok_blocks(
+    session: &mut Session<'_>,
+    data_step0: u64,
+    k: u64,
+) -> Result<(), DriverFailure> {
     // Dữ liệu nhiều khối: bước tuyệt đối s = d0 + (k - 1) dùng khối
     // s mod W, ghi vào slot input/target trước forward (chương trình có
     // backward giữ mọi tensor sống tới op cuối nên slot không bị op khác
     // dùng lại).
-    for tb in &ctx.train.tok_blocks {
+    for tb in &session.train.tok_blocks {
         let b = data_step0.wrapping_add(k - 1) % tb.load.batches;
         for (offset, is_target) in [(tb.input_offset, false), (tb.target_offset, true)] {
             let Some(offset) = offset else {
                 continue;
             };
             let block = tb.load.block(b, is_target);
-            // SAFETY: slot của tensor i64 trong arena step đủ numel × 8
-            // byte (numel khớp khai báo ở lowering); nguồn là Vec riêng,
-            // không chồng arena; không ai truy cập arena đồng thời.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    block.as_ptr() as *const u8,
-                    ctx.step_at(offset),
-                    std::mem::size_of_val(block),
-                );
+            let slot = session
+                .arena
+                .get_mut(offset..)
+                .and_then(|rest| rest.get_mut(..std::mem::size_of_val(block)))
+                .ok_or_else(|| {
+                    unsupported("training step arena does not match the training plan")
+                })?;
+            for (cell, token) in slot.as_chunks_mut().0.iter_mut().zip(block) {
+                *cell = token.to_ne_bytes();
             }
         }
     }
+    Ok(())
 }
 
-/// Unscale grad của mọi tham số với `inv` và cùng cờ found_inf (đặt về 0 trước).
-/// Trả true khi cờ bật, tức có grad không hữu hạn.
-///
-/// # Safety
-/// Như [`run`], với `ctx` dựng từ đúng tham số của lượt chạy đó.
-unsafe fn unscale_param_grads(ctx: &SessionCtx<'_>, inv: f64) -> Result<bool, DriverFailure> {
-    // SAFETY: found_ptr trỏ biến f32 còn sống trên stack.
-    unsafe { ctx.found_ptr.write(0.0) };
-    for p in &ctx.train.params {
-        let grad = descriptor(&p.binding, ctx.at(p.grad_offset));
-        // SAFETY: grad nằm trong vùng session, found_inf trên stack,
-        // hai khoảng không giao; descriptor trên stack, ngoài forbidden.
-        unsafe {
-            dispatch_amp_unscale_check_checked(
-                &grad,
-                &ctx.found_desc,
-                inv,
-                ctx.plan.kernel_path,
-                ctx.forbidden,
-                ctx.ws_ptr,
-                ctx.train.ws_bytes,
-            )
-        }
+/// Unscale grad của mọi tham số với `inv`, kể cả sau khi đã gặp grad không hữu hạn.
+/// Trả true khi có grad không hữu hạn.
+fn unscale_param_grads(session: &mut Session<'_>, inv: f64) -> Result<bool, DriverFailure> {
+    let region = ArenaMut::new(session.region);
+    let mut env = CallEnv::new(session.plan.kernel_path, session.forbidden, session.ws)
         .map_err(driver_failure_from_dispatch)?;
+    let mut non_finite = false;
+    for (p, views) in session.train.params.iter().zip(session.views) {
+        let grad = region
+            .bind(&p.binding.name, &views.grad)
+            .map_err(driver_failure_from_dispatch)?;
+        non_finite |= unscale_check(&mut env, &grad, inv).map_err(driver_failure_from_dispatch)?;
     }
-    // SAFETY: như trên.
-    Ok(unsafe { ctx.found_ptr.read() } != 0.0)
+    Ok(non_finite)
 }
 
 /// Pha update của một bước: AdamW cho từng tham số theo thứ tự, rồi tăng `t`.
 /// Lỗi giữa chừng thì `dirty` còn bật.
-///
-/// # Safety
-/// Như [`run`], với `ctx` dựng từ đúng tham số của lượt chạy đó.
-unsafe fn update_params(
-    ctx: &SessionCtx<'_>,
+fn update_params(
+    session: &mut Session<'_>,
     state: &mut OptimizerState,
     #[cfg(feature = "fault-injection")] inject_update_error: bool,
 ) -> Result<(), DriverFailure> {
-    let train = ctx.train;
+    let train = session.train;
     let opt = &train.optimizer;
     let codegen = mll_backend_cpu::codegen::mode();
     state.dirty = true;
+    let arena = ArenaMut::new(session.arena);
+    let region = ArenaMut::new(session.region);
+    let mut env = CallEnv::new(session.plan.kernel_path, session.forbidden, session.ws)
+        .map_err(driver_failure_from_dispatch)?;
     #[cfg(feature = "fault-injection")]
     let last = train.params.len() - 1;
-    for (idx, p) in train.params.iter().enumerate() {
-        let param = descriptor(&p.binding, ctx.step_at(p.step_offset));
-        let grad = descriptor(&p.binding, ctx.at(p.grad_offset));
+    for (idx, (p, views)) in train.params.iter().zip(session.views).enumerate() {
         #[cfg(feature = "fault-injection")]
-        let m_ptr = if inject_update_error && idx == last {
-            ctx.at(p.grad_offset)
+        let m = if inject_update_error && idx == last {
+            &views.grad
         } else {
-            ctx.at(p.m_offset)
+            &views.m
         };
         #[cfg(not(feature = "fault-injection"))]
-        let m_ptr = ctx.at(p.m_offset);
-        let m = descriptor(&p.binding, m_ptr);
-        let v = descriptor(&p.binding, ctx.at(p.v_offset));
-        // SAFETY: param trong arena step, grad/m/v ở các ô rời nhau của
-        // vùng session, mỗi ô đủ cỡ binding; descriptor trên stack.
-        unsafe {
-            // Sinh mã (`MLL_CODEGEN`) trên làn fast; không áp dụng được thì
-            // kernel C bên dưới, kể cả để báo đúng lỗi.
-            if try_adamw_step(
-                codegen,
-                ctx.plan.kernel_path,
-                &param,
-                &grad,
-                &m,
-                &v,
-                state.t[idx],
-                opt.lr,
-                opt.beta1,
-                opt.beta2,
-                opt.weight_decay,
-                opt.eps,
-                ctx.forbidden,
-            ) {
-                continue;
-            }
-            dispatch_adamw_step_checked(
-                &param,
-                &grad,
-                &m,
-                &v,
-                state.t[idx],
-                opt.lr,
-                opt.beta1,
-                opt.beta2,
-                opt.weight_decay,
-                opt.eps,
-                ctx.plan.kernel_path,
-                ctx.forbidden,
-                ctx.ws_ptr,
-                train.ws_bytes,
-            )
-        }
-        .map_err(driver_failure_from_dispatch)?;
+        let m = &views.m;
+        let name = &p.binding.name;
+        let tensors = AdamwTensors {
+            param: arena
+                .bind(name, &views.param)
+                .map_err(driver_failure_from_dispatch)?,
+            grad: region
+                .bind(name, &views.grad)
+                .map_err(driver_failure_from_dispatch)?,
+            exp_avg: region.bind(name, m).map_err(driver_failure_from_dispatch)?,
+            exp_avg_sq: region
+                .bind(name, &views.v)
+                .map_err(driver_failure_from_dispatch)?,
+        };
+        let params = AdamwParams {
+            step: state.t[idx],
+            lr: opt.lr,
+            beta1: opt.beta1,
+            beta2: opt.beta2,
+            weight_decay: opt.weight_decay,
+            eps: opt.eps,
+        };
+        adamw_step(&mut env, codegen, &tensors, &params).map_err(driver_failure_from_dispatch)?;
     }
     for t in &mut state.t {
         *t += 1;
@@ -840,75 +838,58 @@ unsafe fn update_params(
 /// Vòng bước 1..=`steps`: khối tok, forward, dòng loss, backward, unscale (cờ bật
 /// thì bỏ bước), update. Dòng `step k: ...` gửi qua `emit` khi bước đã xong, nên
 /// bước lỗi giữa chừng không để lại dòng nào. `save` chạy sau các bước `every: N`.
-///
-/// # Safety
-/// Như [`run`], với `ctx` dựng từ đúng tham số của lượt chạy đó.
 #[allow(clippy::too_many_arguments)]
-unsafe fn run_steps(
-    ctx: &SessionCtx<'_>,
+fn run_steps(
+    session: &mut Session<'_>,
     loss: &LossSlot,
     data_t0: i64,
-    forward: &mut dyn FnMut(bool) -> Result<(), DriverFailure>,
+    forward: &mut Forward<'_>,
     emit: &mut dyn FnMut(&str),
     save: &mut Save<'_>,
     state: &mut OptimizerState,
     #[cfg(feature = "fault-injection")] inject_update_error: bool,
 ) -> Result<(), DriverFailure> {
-    let train = ctx.train;
+    let (train, plan) = (session.train, session.plan);
     let layout = &train.layout;
-    let grad_base = ctx.region_base as *mut c_void;
+    let grad_len = train.grad_len()?;
     let mut lines = String::new();
     let mut warned_non_finite = false;
     // data_t0 >= 0 và data_t0 + steps không tràn i64 (`read_optimizer_state`).
     let data_step0 = u64::try_from(data_t0).unwrap_or(0);
     let mut chain: Option<BackwardChain<'_>> = None;
     for k in 1..=train.steps {
-        // SAFETY: điều kiện của hàm.
-        unsafe { write_tok_blocks(ctx, data_step0, k) };
+        write_tok_blocks(session, data_step0, k)?;
         // Snapshot chỉ dựng ở bước cuối; báo cáo chỉ in snapshot bước đó.
-        forward(k == train.steps)?;
+        forward(session.arena, k == train.steps)?;
         lines.clear();
-        let loss_non_finite;
-        {
-            // SAFETY: step_base trỏ arena_len byte còn sống; không ghi đồng
-            // thời; view chỉ sống trong khối này.
-            let view =
-                unsafe { std::slice::from_raw_parts(ctx.step_base as *const u8, ctx.arena_len) };
-            let text = loss_text(view, loss.offset, loss.rows, loss.cols, loss.dtype);
-            let _ = writeln!(lines, "step {k}: loss = {text}");
-            loss_non_finite = matches!(text.as_str(), "NaN" | "inf" | "-inf").then_some(text);
-        }
+        let text = loss_text(session.arena, loss.offset, loss.rows, loss.cols, loss.dtype);
+        let _ = writeln!(lines, "step {k}: loss = {text}");
+        let loss_non_finite = matches!(text.as_str(), "NaN" | "inf" | "-inf").then_some(text);
         // Tiền kiểm một lần, sau forward đầu tiên (giữ thứ tự báo lỗi), rồi dùng
-        // cho mọi bước: plan, binding và hai arena không đổi trong cả lượt chạy.
+        // cho mọi bước: plan, binding và cỡ hai arena không đổi trong cả lượt chạy.
         let chain = match &chain {
             Some(chain) => chain,
-            // SAFETY: điều kiện của hàm; grad_base trỏ vùng session đủ
-            // `layout.grad_bytes` byte, sống hết vòng bước.
             None => chain.insert(
-                unsafe {
-                    BackwardChain::new(
-                        ctx.plan,
-                        &layout.graph,
-                        &layout.backward,
-                        &layout.forward_names,
-                        ctx.bindings,
-                        &layout.grad_bindings,
-                        ctx.step_base,
-                        grad_base,
-                        layout.seed_id,
-                        train.seed,
-                    )
-                }
+                BackwardChain::new(
+                    plan,
+                    &layout.graph,
+                    &layout.backward,
+                    &layout.forward_names,
+                    session.bindings,
+                    &layout.grad_bindings,
+                    &*session.arena,
+                    &session.region[..grad_len],
+                    layout.seed_id,
+                    train.seed,
+                )
                 .map_err(driver_failure_from_dispatch)?,
             ),
         };
-        // SAFETY: điều kiện của hàm; ws_ptr đủ `ws_bytes` byte căn 64, không giao
-        // arena nào; forbidden gồm arena step, pool và vùng session.
-        unsafe { chain.run(ctx.forbidden, ctx.ws_ptr, train.ws_bytes) }
+        chain
+            .run(session.arena, &mut session.region[..grad_len], session.ws)
             .map_err(driver_failure_from_dispatch)?;
         let skipped = match train.inv_scale {
-            // SAFETY: điều kiện của hàm.
-            Some(inv) => unsafe { unscale_param_grads(ctx, inv) }?,
+            Some(inv) => unscale_param_grads(session, inv)?,
             None => false,
         };
         if skipped {
@@ -924,21 +905,17 @@ unsafe fn run_steps(
                     "warning: step {k}: loss is {text}; the optimizer still updates, so parameters and any saved checkpoint may hold NaN"
                 ));
             }
-            // SAFETY: điều kiện của hàm.
-            unsafe {
-                update_params(
-                    ctx,
-                    state,
-                    #[cfg(feature = "fault-injection")]
-                    inject_update_error,
-                )
-            }?;
+            update_params(
+                session,
+                state,
+                #[cfg(feature = "fault-injection")]
+                inject_update_error,
+            )?;
         }
         emit(&lines);
         // Bước cuối do `run` lưu.
         if k < train.steps && train.save_every.is_some_and(|n| k.is_multiple_of(n)) {
-            // SAFETY: điều kiện của hàm.
-            match unsafe { save_after(ctx, state, data_t0, k, save) } {
+            match save_after(session, state, data_t0, k, save) {
                 Ok(line) => emit(&format!("step {k}: {line}")),
                 Err(failure) => note(&format!(
                     "warning: step {k}: checkpoint not saved; training goes on and the previous file is unchanged:\n  {}",
@@ -951,76 +928,55 @@ unsafe fn run_steps(
 }
 
 /// Lưu checkpoint của lượt chạy dừng sau bước `k`; trả dòng `checkpoint saved`.
-///
-/// # Safety
-/// Như [`run`], với `ctx` dựng từ đúng tham số của lượt chạy đó.
-unsafe fn save_after(
-    ctx: &SessionCtx<'_>,
+fn save_after(
+    session: &Session<'_>,
     state: &OptimizerState,
     data_t0: i64,
     k: u64,
     save: &mut Save<'_>,
 ) -> Result<String, DriverFailure> {
-    // SAFETY: hai con trỏ trỏ arena step dài `arena_len` byte và vùng session dài
-    // `region_len` byte còn sống; không kernel nào chạy khi hai view còn sống.
-    let (arena, region) = unsafe {
-        (
-            std::slice::from_raw_parts(ctx.step_base as *const u8, ctx.arena_len),
-            std::slice::from_raw_parts(ctx.region_base as *const u8, ctx.train.region_len),
-        )
-    };
-    save(
-        arena,
-        checkpoint_state(ctx.train, state, region, data_t0, k),
-    )
+    let tensors = checkpoint_state(session.train, state, session.region, data_t0, k);
+    save(session.arena, tensors)
 }
 
 /// Unscale grad của tensor không phải tham số sau bước cuối, cho dòng grad.
-///
-/// # Safety
-/// Như [`run`], với `ctx` dựng từ đúng tham số của lượt chạy đó.
-unsafe fn unscale_other_grads(ctx: &SessionCtx<'_>, shapes: &Shapes) -> Result<(), DriverFailure> {
-    let train = ctx.train;
+fn unscale_other_grads(session: &mut Session<'_>, shapes: &Shapes) -> Result<(), DriverFailure> {
+    let train = session.train;
     let layout = &train.layout;
     // Dòng grad in grad đã unscale: grad tham số đã unscale tại
     // chỗ mỗi bước; grad số thực của tensor khác còn mang thang loss nên
     // unscale bằng cùng kernel, chỉ cho báo cáo (vùng grad không dùng lại).
-    if let Some(inv) = train.inv_scale {
-        for (id, name) in layout.forward_names.iter().enumerate() {
-            if id as u32 == layout.seed_id || train.params.iter().any(|p| &p.name == name) {
-                continue;
-            }
-            let Some(&(rows, cols, dtype, _)) = shapes.get(name) else {
-                continue;
-            };
-            if !matches!(dtype, DType::F64 | DType::F32 | DType::BF16 | DType::F16)
-                || rows.saturating_mul(cols) == 0
-            {
-                continue;
-            }
-            let grad = descriptor(&layout.grad_bindings[id], ctx.at(layout.offsets[id]));
-            // SAFETY: như unscale grad tham số trong vòng bước.
-            unsafe {
-                ctx.found_ptr.write(0.0);
-                dispatch_amp_unscale_check_checked(
-                    &grad,
-                    &ctx.found_desc,
-                    inv,
-                    ctx.plan.kernel_path,
-                    ctx.forbidden,
-                    ctx.ws_ptr,
-                    train.ws_bytes,
-                )
-            }
-            .map_err(driver_failure_from_dispatch)?;
+    let Some(inv) = train.inv_scale else {
+        return Ok(());
+    };
+    let grad_len = train.grad_len()?;
+    let region = ArenaMut::new(session.region);
+    let mut env = CallEnv::new(session.plan.kernel_path, session.forbidden, session.ws)
+        .map_err(driver_failure_from_dispatch)?;
+    for (id, name) in layout.forward_names.iter().enumerate() {
+        if id as u32 == layout.seed_id || train.params.iter().any(|p| &p.name == name) {
+            continue;
         }
+        let Some(&(rows, cols, dtype, _)) = shapes.get(name) else {
+            continue;
+        };
+        if !matches!(dtype, DType::F64 | DType::F32 | DType::BF16 | DType::F16)
+            || rows.saturating_mul(cols) == 0
+        {
+            continue;
+        }
+        let offset = layout.offsets[id];
+        let end = layout.offsets.get(id + 1).copied().unwrap_or(grad_len);
+        let grad = tensor_view(&region, &layout.grad_bindings[id], offset, end - offset)?;
+        // Grad không hữu hạn vẫn in ra như nó là.
+        unscale_check(&mut env, &grad, inv).map_err(driver_failure_from_dispatch)?;
     }
     Ok(())
 }
 
 /// Tensor state optimizer để lưu checkpoint, m và v mượn từ `region`; rỗng khi không
 /// lưu tham số nào.
-/// `region` là vùng session, `data_t0` là vị trí dữ liệu trước bước đầu, `steps` là số
+/// `region` là vùng session (không cần phần workspace), `data_t0` là vị trí dữ liệu trước bước đầu, `steps` là số
 /// bước đã chạy.
 fn checkpoint_state<'a>(
     train: &TrainPlan,
@@ -1089,54 +1045,39 @@ fn checkpoint_state<'a>(
     saved_state
 }
 
-/// Các dòng grad rồi param của báo cáo, sau kernel cuối. `region` là vùng
-/// session, tham số đọc từ arena step.
-///
-/// # Safety
-/// Như [`run`], với `ctx` dựng từ đúng tham số của lượt chạy đó.
-unsafe fn report_tail(
-    ctx: &SessionCtx<'_>,
-    shapes: &Shapes,
-    region: &[u8],
-) -> Result<String, DriverFailure> {
-    let train = ctx.train;
+/// Các dòng grad rồi param của báo cáo, sau kernel cuối.
+fn report_tail(session: &Session<'_>, shapes: &Shapes) -> Result<String, DriverFailure> {
+    let train = session.train;
     let layout = &train.layout;
     let mut tail = String::new();
-    let grad_len = usize::try_from(layout.grad_bytes).map_err(|_| too_large("grad arena"))?;
     for line in backward_report_lines(
         &layout.graph,
         &layout.backward,
         &layout.forward_names,
         layout.seed_id,
         &layout.offsets,
-        &region[..grad_len],
+        &session.region[..train.grad_len()?],
         shapes,
     ) {
         tail.push_str(&line);
     }
-    // SAFETY: như view của loss trong `run_steps`.
-    let view = unsafe { std::slice::from_raw_parts(ctx.step_base as *const u8, ctx.arena_len) };
     for p in &train.params {
         let (rows, cols) = report_rows_cols(p.rows, p.cols, p.ndim);
-        let text = dump_rows_text(view, p.step_offset, rows, cols, p.dtype);
+        let text = dump_rows_text(session.arena, p.step_offset, rows, cols, p.dtype);
         let _ = writeln!(tail, "param {}: [{text}]", p.name);
     }
     Ok(tail)
 }
 
-/// Chạy `epochs` bước forward, backward, update.
+/// Chạy `epochs` bước forward, backward, update trên arena step `arena`.
 ///
-/// `forward(with_snapshot)` chạy một lần forward của plan trên arena step
+/// `forward(arena, with_snapshot)` chạy một lần forward của plan
 /// (snapshot của nó do caller giữ, chỉ dựng khi `with_snapshot`); lỗi của mọi pha trả nguyên chẩn đoán, caller thêm dump
 /// pool khi lỗi dừng session. `emit` nhận các dòng của từng bước ngay khi bước
 /// đó xong. `save` chạy một lần sau kernel cuối, và giữa chừng khi có `every: N`.
 ///
-/// # Safety
-/// `step_base` trỏ arena step đã giữ chỗ, ít nhất `arena_len` byte và ít nhất
-/// `plan.s_step_bytes` byte, sống suốt lời gọi; trong lời gọi arena step chỉ
-/// được truy cập qua `step_base` (kể cả trong `forward`). `bindings` là binding
-/// forward mà prepare dùng để dựng `train`. `forbidden_base` gồm arena step và
-/// pool KV của phiên.
+/// `bindings` là binding forward mà prepare dùng để dựng `train`. `forbidden_base`
+/// gồm arena step và pool KV của phiên.
 ///
 /// `loaded` là state đọc bằng `read_optimizer_state` (None: m, v bằng 0,
 /// `t = 0`). `inject_update_error` (`--inject-fault update-error`, chỉ có khi
@@ -1145,15 +1086,14 @@ unsafe fn report_tail(
 /// trước đã cập nhật (`dirty` còn bật); hàm trả nguyên lỗi đó và không dựng
 /// state lưu.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn run(
+pub(crate) fn run(
     train: &TrainPlan,
     plan: &StepPlan,
     bindings: &[TensorBinding],
     shapes: &Shapes,
-    step_base: *mut c_void,
-    arena_len: usize,
+    arena: &mut [u8],
     forbidden_base: &[(usize, usize)],
-    forward: &mut dyn FnMut(bool) -> Result<(), DriverFailure>,
+    forward: &mut Forward<'_>,
     emit: &mut dyn FnMut(&str),
     save: &mut Save<'_>,
     loaded: Option<OptimLoad>,
@@ -1163,68 +1103,40 @@ pub(crate) unsafe fn run(
     let (mut region, param_t, data_t0) = session_region(train, loaded.as_ref())?;
     // Đã chép vào vùng session: không giữ thêm một bản m, v suốt lượt huấn luyện.
     drop(loaded);
-    // Con trỏ vùng session lấy một lần; mọi kernel của vòng lặp dùng nó.
-    let region_base: *mut u8 = region.as_mut_ptr();
     let mut forbidden: Vec<(usize, usize)> = forbidden_base.to_vec();
-    forbidden.push((region_base as usize, train.region_len));
-    let ws_ptr: *mut c_void = if train.ws_bytes > 0 {
-        // SAFETY: ws_offset + ws_bytes == region_len.
-        unsafe { region_base.add(train.ws_offset) as *mut c_void }
-    } else {
-        std::ptr::null_mut()
-    };
-
-    // Cờ found_inf: f32 0-D trên stack, chỉ truy cập qua `found_ptr`.
-    let mut found_inf: f32 = 0.0;
-    let found_ptr: *mut f32 = &raw mut found_inf;
-    let found_desc = MllTensor {
-        data: found_ptr as *mut c_void,
-        dtype: DType::F32 as i32,
-        ndim: 0,
-        shape: [0; MLL_MAX_DIMS],
-        stride: [0; MLL_MAX_DIMS],
-    };
-    let ctx = SessionCtx {
+    forbidden.push((region.as_ptr().addr(), region.len()));
+    let (region, ws) = region.split_at_mut(train.ws_offset);
+    let views = param_views(train, arena.len(), region.len())?;
+    let mut session = Session {
         train,
         plan,
         bindings,
-        step_base,
-        arena_len,
-        region_base,
-        ws_ptr,
+        views: &views,
+        arena,
+        region,
+        ws,
         forbidden: &forbidden,
-        found_ptr,
-        found_desc,
     };
-
     let mut state = OptimizerState {
         t: param_t,
         dirty: false,
     };
-    // SAFETY: điều kiện của hàm; `ctx` dựng ngay trên từ tham số của lời gọi
-    // này, vùng session, `forbidden` và cờ found_inf sống tới cuối hàm.
-    unsafe {
-        run_steps(
-            &ctx,
-            &loss,
-            data_t0,
-            forward,
-            emit,
-            save,
-            &mut state,
-            #[cfg(feature = "fault-injection")]
-            inject_update_error,
-        )
-    }?;
+    run_steps(
+        &mut session,
+        &loss,
+        data_t0,
+        forward,
+        emit,
+        save,
+        &mut state,
+        #[cfg(feature = "fault-injection")]
+        inject_update_error,
+    )?;
     debug_assert!(!state.dirty);
-    // SAFETY: như trên.
-    unsafe { unscale_other_grads(&ctx, shapes) }?;
-    // Từ đây không kernel nào chạy nữa nên vùng session được đọc trực tiếp.
+    unscale_other_grads(&mut session, shapes)?;
     // Lưu trước khi dựng báo cáo: chữ của tham số lớn dài hơn chính nó, và vùng session
     // còn sống nên checkpoint ghi thẳng từ đó.
-    // SAFETY: như trên.
-    let saved = unsafe { save_after(&ctx, &state, data_t0, train.steps, save) };
-    // SAFETY: như trên.
-    let tail = unsafe { report_tail(&ctx, shapes, &region) }?;
+    let saved = save_after(&session, &state, data_t0, train.steps, save);
+    let tail = report_tail(&session, shapes)?;
     Ok(TrainOutput { tail, saved })
 }

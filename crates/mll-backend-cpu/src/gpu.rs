@@ -2,7 +2,7 @@
 //! (`csrc/gpu/vk_matmul.c`).
 //!
 //! [`init`] tạo một ctx Vulkan cho cả tiến trình, trong bộ nhớ Rust sở hữu; mọi lời gọi qua ctx
-//! đi qua khóa của nó (cùng kiểu với `OPENBLAS_GATE` của `dispatch`). Chưa init thì dispatcher
+//! đi qua khóa của nó (cùng kiểu với `OPENBLAS_GATE` của `kernel_call`). Chưa init thì dispatcher
 //! chạy matmul trên CPU như cũ. Gọi [`init`] SAU `blas_init::init`: driver Vulkan sinh luồng, còn
 //! init OpenBLAS đòi tiến trình một luồng.
 //!
@@ -40,6 +40,9 @@ pub struct GpuDevice {
     /// `maxMemoryAllocationSize`, `u64::MAX` khi driver không cho biết. Matmul cần hơn mức này
     /// chạy trên CPU.
     pub max_buffer_bytes: u64,
+    /// Thiết bị có khai `shaderDenormPreserveFloat32` không; `None` khi không hỏi được. Chỉ để
+    /// đọc, không đổi cách tính.
+    pub denorm_preserve_f32: Option<bool>,
 }
 
 impl GpuDevice {
@@ -172,6 +175,7 @@ mod vulkan {
             device_id: 0,
             device_name: [0; 256],
             max_buffer_bytes: 0,
+            denorm_preserve_f32: 0,
         };
         let mut err = MllVkError::default();
         // SAFETY: ctx có ít nhất `bytes` byte, căn 8; info, err là biến cục bộ ghi được.
@@ -195,6 +199,12 @@ mod vulkan {
                 api_version: info.api_version,
                 driver_version: info.driver_version,
                 max_buffer_bytes: info.max_buffer_bytes,
+                // MLL_VK_DENORM_* của vk_matmul.h.
+                denorm_preserve_f32: match info.denorm_preserve_f32 {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                },
             },
             ctx: Mutex::new(ctx),
         })
@@ -243,6 +253,8 @@ mod vulkan {
     }
 
     impl Gpu {
+        /// # Safety
+        /// Như bản có Vulkan; bản này không bao giờ được gọi.
         pub(super) unsafe fn matmul(
             &self,
             _out: &MllTensor,

@@ -227,14 +227,16 @@
 
 use mll_backend_cpu::blas_init::{self, WarmupBuffer};
 use mll_backend_cpu::codegen::CodegenMode;
-use mll_backend_cpu::dispatch::{
-    DispatchError, TensorBinding, backward_chain_workspace, open_session, run_backward_chain,
-    run_step_scratch_bytes,
+use mll_backend_cpu::cpu_features::{f32_to_bf16, f32_to_f16, set_ftz_daz};
+use mll_backend_cpu::dispatch::safe::{
+    backward_chain_workspace, run_backward_chain, run_step_scratch_bytes,
 };
+use mll_backend_cpu::dispatch::{DispatchError, TensorBinding, open_session};
 use mll_backend_cpu::mem_query::CpuMemoryQuery;
 use mll_backend_cpu::paged_pool::PAGE_BYTES;
 #[cfg(feature = "fault-injection")]
 use mll_backend_cpu::paged_pool::PoolMemory;
+use mll_backend_cpu::region::{AlignedArena, ProbeRegion, QueryArena};
 use mll_core::ast::{ExprKind, Item, Stmt};
 use mll_core::autodiff::{BackwardGraph, Graph};
 use mll_core::checkpoint::{CheckpointError, CheckpointView};
@@ -251,7 +253,6 @@ use mll_core::schema::{BlockConfig, MemoryCfg, OptimizerCfg};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-mod arena;
 mod block_names;
 mod decode;
 mod execute;
@@ -1915,8 +1916,7 @@ fn run_program(
     // không tự init nên driver gọi tường minh ở đây.
     // FTZ/DAZ cho phần chạy: đặt sau biên dịch (hằng số dưới chuẩn vẫn đọc đúng) và
     // trước khi tạo luồng nào, để pool, luồng OpenBLAS và luồng matmul thừa hưởng.
-    // SAFETY: hàm C chỉ đổi hai bit FTZ, DAZ trong MXCSR của luồng này.
-    unsafe { mll_backend_cpu::kernels::mll_fp_set_ftz_daz() };
+    set_ftz_daz();
     let mut warmup = WarmupBuffer::new();
     if let Err(e) = blas_init::init(&mut warmup) {
         return Err(DriverFailure::new(
@@ -1966,7 +1966,7 @@ fn run_program(
     let blocks = prepared.blocks;
     let arena_len = prepared.arena_len;
     let arena_align = prepared.plan.alignment_bytes;
-    let mut reserved_arena: Option<arena::AlignedArena> = None;
+    let mut reserved_arena: Option<AlignedArena> = None;
     let query = CpuMemoryQuery;
     open_session(
         &query,
@@ -1982,7 +1982,7 @@ fn run_program(
                     .min(gpu_device.map_or(0, |d| d.max_buffer_bytes)),
             ),
         || {
-            reserved_arena = arena::AlignedArena::zeroed(arena_len, arena_align);
+            reserved_arena = AlignedArena::zeroed(arena_len, arena_align);
             Ok(())
         },
     )
@@ -3752,13 +3752,10 @@ fn fill_weight_init(
                 arena[at..at + 4].copy_from_slice(&(v as f32).to_ne_bytes());
             }
             DType::BF16 | DType::F16 => {
-                // SAFETY: hàm chuyển thuần của ABI, không chạm bộ nhớ.
-                let bits = unsafe {
-                    if dtype == DType::BF16 {
-                        mll_backend_cpu::ffi::raw::mll_abi_f32_to_bf16(v as f32)
-                    } else {
-                        mll_backend_cpu::ffi::raw::mll_abi_f32_to_f16(v as f32)
-                    }
+                let bits = if dtype == DType::BF16 {
+                    f32_to_bf16(v as f32)
+                } else {
+                    f32_to_f16(v as f32)
                 };
                 let at = base + i * 2;
                 arena[at..at + 2].copy_from_slice(&bits.to_ne_bytes());
@@ -5589,8 +5586,7 @@ fn check_backward_loss_one_element(
 fn backward_grad_lines(
     plan: &StepPlan,
     forward_bindings: &[TensorBinding],
-    step_base: *mut std::ffi::c_void,
-    forbidden_base: &[(usize, usize)],
+    arena: &mut [u8],
     shapes: &HashMap<String, (u64, u64, DType, u8)>,
     site: &BackwardSite,
     loss_scale: Option<f64>,
@@ -5599,80 +5595,45 @@ fn backward_grad_lines(
     let total_usize =
         usize::try_from(chain.grad_bytes).map_err(|_| backward_size_overflow("grad arena"))?;
     // Offset grad căn 64 (`backward_layout`) nên vùng cũng căn 64.
-    let mut grad_arena = arena::AlignedArena::zeroed(total_usize, 64).ok_or_else(|| {
+    let mut grad_arena = AlignedArena::zeroed(total_usize, 64).ok_or_else(|| {
         DriverFailure::new(
             codes::consts::R_0111,
             format!("grad arena of {total_usize} bytes cannot be allocated"),
             false,
         )
     })?;
-    // Forbidden như forward (arena step, cộng khoảng pool khi có paged
-    // op qua forbidden_base) cộng chính arena grad theo yêu cầu
-    // của run_backward_chain.
-    let mut forbidden_backward: Vec<(usize, usize)> = forbidden_base.to_vec();
-    forbidden_backward.push((grad_arena.as_ptr() as usize, grad_arena.len()));
     // Seed = thang loss (mặc định 1.0 khi vắng). Chuỗi
     // backward tuyến tính theo seed nên nhân seed tương đương nhân thang
     // loss. Không có optimizer nên không unscale: grad in ra ở vòng báo
     // cáo bên dưới là grad đã thang, định dạng giữ nguyên.
     let seed_value = loss_scale.unwrap_or(1.0);
-    let grad_base = grad_arena.as_mut_ptr() as *mut std::ffi::c_void;
     // Workspace đúng số byte runner cần (vùng tạm cộng dồn + scratch
     // kernel lớn nhất), hỏi qua cùng tiền kiểm của runner; lỗi cấu trúc
     // map như lỗi runner. Prepare tính ngân sách bằng cùng hàm này.
-    // SAFETY: step_base trỏ arena forward còn sống; grad_arena đủ tổng
-    // bump căn 64 của `backward_layout`; hàm không đọc hay ghi vùng nào.
-    let ws_size =
-        unsafe { backward_workspace_bytes(plan, &chain, forward_bindings, step_base, grad_base) }?;
-    let ws_layout = if ws_size > 0 {
-        Some(
-            std::alloc::Layout::from_size_align(ws_size, 64).map_err(|_| {
-                DriverFailure::unregistered("backward workspace layout invalid", true)
-            })?,
+    let ws_size = backward_workspace_bytes(plan, &chain, forward_bindings, &*arena, &*grad_arena)?;
+    std::alloc::Layout::from_size_align(ws_size, 64)
+        .map_err(|_| DriverFailure::unregistered("backward workspace layout invalid", true))?;
+    let mut ws = AlignedArena::zeroed(ws_size, 64).ok_or_else(|| {
+        DriverFailure::new(
+            codes::consts::R_0111,
+            format!("backward workspace of {ws_size} bytes cannot be allocated"),
+            false,
         )
-    } else {
-        None
-    };
-    let ws_ptr = match ws_layout {
-        Some(layout) => {
-            // SAFETY: layout hợp lệ, cỡ khác 0; alloc_zeroed trả null khi
-            // hết bộ nhớ, kiểm ngay dưới đây trước mọi dùng con trỏ.
-            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-            if ptr.is_null() {
-                return Err(DriverFailure::new(
-                    codes::consts::R_0111,
-                    format!("backward workspace of {ws_size} bytes cannot be allocated"),
-                    false,
-                ));
-            }
-            ptr
-        }
-        None => std::ptr::null_mut(),
-    };
-    // SAFETY: như lời gọi hỏi workspace ở trên; ws là vùng vừa cấp căn 64
-    // đúng `ws_size` byte (hoặc null khi runner không cần) và được thu hồi
-    // sau lời gọi.
-    let result = unsafe {
-        run_backward_chain(
-            plan,
-            &chain.graph,
-            &chain.backward,
-            &chain.forward_names,
-            forward_bindings,
-            &chain.grad_bindings,
-            step_base,
-            grad_base,
-            chain.seed_id,
-            seed_value,
-            &forbidden_backward,
-            ws_ptr as *mut std::ffi::c_void,
-            ws_size,
-        )
-    };
-    if let Some(layout) = ws_layout {
-        // SAFETY: ws_ptr từ alloc_zeroed với đúng layout này, chưa thu hồi.
-        unsafe { std::alloc::dealloc(ws_ptr, layout) };
-    }
+    })?;
+    let result = run_backward_chain(
+        plan,
+        &chain.graph,
+        &chain.backward,
+        &chain.forward_names,
+        forward_bindings,
+        &chain.grad_bindings,
+        arena,
+        &mut grad_arena,
+        &mut ws,
+        chain.seed_id,
+        seed_value,
+    );
+    drop(ws);
     result.map_err(driver_failure_from_dispatch)?;
     Ok(backward_report_lines(
         &chain.graph,
@@ -5810,66 +5771,26 @@ fn backward_layout(
 /// Số byte workspace của chuỗi backward: đúng giá trị
 /// [`backward_chain_workspace`] trả, cùng tiền kiểm của runner. Nguồn duy
 /// nhất của cỡ workspace cho cả ngân sách ở prepare lẫn vùng cấp ở execute.
-///
-/// # Safety
-/// Như [`backward_chain_workspace`]: `step_base` trỏ vùng ít nhất
-/// `plan.s_step_bytes` byte, `grad_base` trỏ vùng ít nhất
-/// `layout.grad_bytes` byte (hoặc null khi bằng 0); không vùng nào bị đọc
-/// hay ghi.
-unsafe fn backward_workspace_bytes(
+/// Không vùng nào bị đọc hay ghi.
+fn backward_workspace_bytes<'q>(
     plan: &StepPlan,
     layout: &BackwardLayout,
     forward_bindings: &[TensorBinding],
-    step_base: *mut std::ffi::c_void,
-    grad_base: *mut std::ffi::c_void,
+    arena: impl Into<QueryArena<'q>>,
+    grad: impl Into<QueryArena<'q>>,
 ) -> Result<usize, DriverFailure> {
-    // SAFETY: điều kiện của caller ở tài liệu hàm.
-    unsafe {
-        backward_chain_workspace(
-            plan,
-            &layout.graph,
-            &layout.backward,
-            &layout.forward_names,
-            forward_bindings,
-            &layout.grad_bindings,
-            step_base,
-            grad_base,
-            layout.seed_id,
-        )
-    }
+    backward_chain_workspace(
+        plan,
+        &layout.graph,
+        &layout.backward,
+        &layout.forward_names,
+        forward_bindings,
+        &layout.grad_bindings,
+        arena,
+        grad,
+        layout.seed_id,
+    )
     .map_err(driver_failure_from_dispatch)
-}
-
-/// Vùng căn 64 chưa khởi tạo, chỉ để dựng descriptor khi hỏi cỡ workspace
-/// ở prepare (arena thật chưa tồn tại); không byte nào được đọc hay ghi.
-struct ProbeRegion {
-    ptr: *mut u8,
-    layout: std::alloc::Layout,
-}
-
-impl ProbeRegion {
-    /// `None` khi layout không hợp lệ hay cấp phát thất bại.
-    fn new(len: u64) -> Option<ProbeRegion> {
-        let len = usize::try_from(len.max(64)).ok()?;
-        let layout = std::alloc::Layout::from_size_align(len, 64).ok()?;
-        // SAFETY: layout hợp lệ, cỡ khác 0; null được kiểm ngay dưới.
-        let ptr = unsafe { std::alloc::alloc(layout) };
-        if ptr.is_null() {
-            return None;
-        }
-        Some(ProbeRegion { ptr, layout })
-    }
-
-    fn base(&self) -> *mut std::ffi::c_void {
-        self.ptr as *mut std::ffi::c_void
-    }
-}
-
-impl Drop for ProbeRegion {
-    fn drop(&mut self) {
-        // SAFETY: ptr từ alloc với đúng layout này, chưa thu hồi.
-        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
-    }
 }
 
 /// Cỡ workspace của chuỗi backward cho ngân sách ở prepare, hỏi qua
@@ -5883,12 +5804,7 @@ fn backward_workspace_probe(
 ) -> Option<u64> {
     let step = ProbeRegion::new(plan.s_step_bytes)?;
     let grad = ProbeRegion::new(layout.grad_bytes)?;
-    // SAFETY: `step` có ít nhất `plan.s_step_bytes` byte, `grad` ít nhất
-    // `layout.grad_bytes` byte, cả hai sống suốt lời gọi.
-    let ws = unsafe {
-        backward_workspace_bytes(plan, layout, forward_bindings, step.base(), grad.base())
-    }
-    .ok()?;
+    let ws = backward_workspace_bytes(plan, layout, forward_bindings, &step, &grad).ok()?;
     u64::try_from(ws).ok()
 }
 
@@ -5920,11 +5836,8 @@ fn runner_scratch_probe(
         return None;
     }
     let step = ProbeRegion::new(plan.s_step_bytes)?;
-    // SAFETY: `step` có ít nhất `plan.s_step_bytes` byte và sống suốt lời gọi;
-    // `forward` mô tả đúng vùng đó như ở execute; hàm chỉ dựng descriptor và
-    // hỏi workspace, không đọc hay ghi byte nào. Không pool: plan không có
-    // paged op (kiểm ở trên).
-    let bytes = unsafe { run_step_scratch_bytes(plan, forward, step.base(), None) };
+    // Không pool: plan không có paged op (kiểm ở trên).
+    let bytes = run_step_scratch_bytes(plan, forward, &step, None).ok()?;
     u64::try_from(bytes).ok()
 }
 
@@ -6064,15 +5977,22 @@ fn alias_ws_failure() -> DriverFailure {
         shape,
         stride,
     };
-    // SAFETY: pool còn sống tới khi check_call chạy ngay sau; chỉ lấy địa chỉ để dựng descriptor.
-    let first = unsafe { pool.views()[0].as_mut_ptr() };
     let second = match pool.map_view(0, PAGE_BYTES) {
-        // SAFETY: v vừa map từ pool còn sống; địa chỉ chỉ dùng trong ca alias-injection này.
-        Ok(v) => unsafe { v.as_mut_ptr() },
+        Ok(v) => v,
         Err(e) => {
             return DriverFailure::new(
                 codes::consts::X_0230,
                 format!("cannot map second view for alias injection: {e}"),
+                true,
+            );
+        }
+    };
+    let (first, second) = match (pool.view_ptr(&pool.views()[0]), pool.view_ptr(&second)) {
+        (Ok(first), Ok(second)) => (first, second),
+        (Err(e), _) | (_, Err(e)) => {
+            return DriverFailure::new(
+                codes::consts::X_0230,
+                format!("cannot resolve view for alias injection: {e}"),
                 true,
             );
         }

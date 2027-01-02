@@ -264,3 +264,28 @@ impl MemoryQuery for CpuMemoryQuery {
         })
     }
 }
+
+/// Đỉnh RSS (KiB) lớn nhất trong các tiến trình con đã kết thúc và đã được chờ.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+// Ranh giới: `getrusage` của libc.
+#[allow(unsafe_code)]
+pub fn children_peak_rss_kib() -> io::Result<i64> {
+    // `struct rusage` của Linux 64-bit: hai timeval (4 từ) rồi 14 long; `ru_maxrss` là từ thứ 4.
+    // SAFETY: đúng chữ ký `getrusage(2)` của libc Linux 64-bit.
+    unsafe extern "C" {
+        fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
+    }
+    const RUSAGE_CHILDREN: i32 = -1;
+    let mut usage = [0i64; 18];
+    // SAFETY: `usage` ghi được, dài 144 byte đúng cỡ `struct rusage` ở trên và căn 8.
+    if unsafe { getrusage(RUSAGE_CHILDREN, &mut usage) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(usage[4])
+}
+
+/// Bố cục `struct rusage` ở hệ khác chưa kiểm nên không hỏi.
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub fn children_peak_rss_kib() -> io::Result<i64> {
+    Err(io::ErrorKind::Unsupported.into())
+}

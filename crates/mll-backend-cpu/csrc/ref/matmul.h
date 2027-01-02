@@ -177,7 +177,7 @@
  * sau khi trả về, không có trạng thái. Luồng và bộ đệm đóng gói nội bộ của OpenBLAS:
  * Chưa kiểm chứng.
  * Gọi đồng thời: runtime chỉ cho tối đa hai lời gọi OpenBLAS cùng lúc (luồng gọi
- * dispatch và worker mll-blas-1 của blas_init.rs, dưới chốt OPENBLAS_GATE của dispatch.rs). Bản đã
+ * dispatch và worker mll-blas-1 của blas_init.rs, dưới chốt OPENBLAS_GATE của kernel_call.rs). Bản đã
  * ghim có USE_LOCKING, cấu hình cho phép gọi bản SINGLE_THREADED từ nhiều luồng; mỗi lời gọi đồng
  * thời giữ một vùng đệm 128 MiB riêng trong bảng đệm chung của tiến trình (Đo).
  */

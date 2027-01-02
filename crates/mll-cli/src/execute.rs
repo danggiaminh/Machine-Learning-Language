@@ -12,12 +12,11 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
 
-use mll_backend_cpu::dispatch::{
-    DispatchError, PreparedStep, StepRunOptions, TensorBinding, run_step_scratch_bytes,
-};
+use mll_backend_cpu::dispatch::safe::{PreparedStep, StepRunOptions, run_step_scratch_bytes};
+use mll_backend_cpu::dispatch::{DispatchError, TensorBinding};
 use mll_backend_cpu::paged_pool::PoolMemory;
+use mll_backend_cpu::region::AlignedArena;
 use mll_backend_cpu::thread_pool::ThreadPool;
 use mll_core::checkpoint::{
     CheckpointError, CheckpointView, check_checkpoint_path, parse_checkpoint,
@@ -28,7 +27,6 @@ use mll_core::dtype::DType;
 use mll_core::paged::{PagedPool, SeqHandle};
 use mll_core::plan::{StepPlan, check_budget};
 
-use crate::arena::AlignedArena;
 use crate::{
     CheckpointIo, DriverFailure, InferDecode, LoweredCall, PreparedPlan, append_dump, arena_i32,
     backward_grad_lines, budget_failure, check_paged_tables, checkpoint_expected,
@@ -75,11 +73,10 @@ pub(crate) fn execute_lowered(
         &prepared.shapes,
         &prepared.synthetic_bindings,
     );
-    let step = StepArena::of(arena);
 
     #[cfg(feature = "fault-injection")]
     if inject == Some(InjectFault::KernelError) {
-        return Err(injected_kernel_failure(&[step.range()]));
+        return Err(injected_kernel_failure(&[addr_range(arena)]));
     }
 
     // Đường dẫn lưu hỏng phải báo trước khi chạy, không phải sau khi huấn luyện.
@@ -89,7 +86,7 @@ pub(crate) fn execute_lowered(
     }
 
     let mut report = report_head(prepared, loaded.tensor_count);
-    let mut resources = RunnerResources::open(prepared, &bindings, step)?;
+    let mut resources = RunnerResources::open(prepared, &bindings, arena)?;
     let cache = prepared.infer_decode.as_ref().and_then(|decode| {
         let prompt = decode.prompt.as_deref().map_or(0, <[i64]>::len);
         decode.cache.as_ref().map(|c| (c, prompt, decode.count))
@@ -100,8 +97,9 @@ pub(crate) fn execute_lowered(
         .transpose()?;
     #[cfg(feature = "fault-injection")]
     let inject_update_error = inject == Some(InjectFault::UpdateError);
-    let result = StepRunner::new(prepared, &bindings, step, &mut resources)
+    let result = StepRunner::new(prepared, &bindings, &mut resources)
         .run(
+            arena,
             &mut report,
             loaded.optim,
             cache_seq.map(|seq| (&mut *paged_pool, seq)),
@@ -130,16 +128,10 @@ pub(crate) fn execute_lowered(
     if let Some(out) = &output.train {
         report.push_str(&out.tail);
     } else if let Some(site) = &prepared.backward {
-        // Lấy lại con trỏ arena trước backward như mọi lần dùng sau
-        // một khoảng truy cập khác, để không dùng `step.base` có thể đã bị
-        // vô hiệu theo Stacked/Tree Borrows. Cùng địa chỉ nên khoảng cấm và
-        // hành vi không đổi.
-        let step_base = arena.as_mut_ptr() as *mut c_void;
         let grad_lines = backward_grad_lines(
             &prepared.plan,
             &bindings,
-            step_base,
-            &resources.forbidden_base,
+            arena,
             &prepared.shapes,
             site,
             prepared.loss_scale,
@@ -676,47 +668,34 @@ fn copy_into_arena(
 /// đường lỗi giữa bước: vẫn trả vùng đúng thứ tự.
 #[cfg(feature = "fault-injection")]
 fn injected_kernel_failure(forbidden: &[(usize, usize)]) -> DriverFailure {
-    use mll_backend_cpu::dispatch::dispatch_matmul_checked;
-    use mll_backend_cpu::ffi::MllTensor;
-    let mut shared = [0f32; 6];
-    let shape = [2, 3, 0, 0, 0, 0, 0, 0];
-    let stride = [3, 1, 0, 0, 0, 0, 0, 0];
-    let make = |ptr: *mut f32| MllTensor {
-        data: ptr as *mut c_void,
-        dtype: 2,
-        ndim: 2,
-        shape,
-        stride,
-    };
-    let a_desc = make(shared.as_mut_ptr());
-    let out_desc = MllTensor {
-        data: shared.as_mut_ptr() as *mut c_void,
-        dtype: 2,
-        ndim: 2,
-        shape: [2, 2, 0, 0, 0, 0, 0, 0],
-        stride: [2, 1, 0, 0, 0, 0, 0, 0],
-    };
-    let mut b_buf = [1.0f32; 6];
-    let b_desc = MllTensor {
-        data: b_buf.as_mut_ptr() as *mut c_void,
-        dtype: 2,
-        ndim: 2,
-        shape: [3, 2, 0, 0, 0, 0, 0, 0],
-        stride: [2, 1, 0, 0, 0, 0, 0, 0],
-    };
-    // Descriptor của ca tiêm nằm trên stack của driver, ngoài arena
-    // một cách cấu trúc; vẫn truyền khoảng cấm thật của arena để
-    // cổng khoảng cấm kiểm đúng danh sách như đường chạy thường.
-    let result = unsafe {
-        dispatch_matmul_checked(
-            &out_desc,
-            &a_desc,
-            &b_desc,
-            forbidden,
-            std::ptr::null_mut(),
-            0,
+    use mll_backend_cpu::dispatch::safe::matmul;
+    use mll_backend_cpu::region::{ArenaMut, CallEnv};
+    use mll_core::plan::KernelPath;
+    // `b` toàn 1.0 ở 24 byte sau; `a` và `out` cùng bắt đầu ở byte 0.
+    let mut buffers = AlignedArena::zeroed(48, 64).expect("48 bytes can be allocated");
+    for value in buffers[24..].as_chunks_mut().0 {
+        *value = 1.0f32.to_ne_bytes();
+    }
+    let buffers = ArenaMut::new(&mut buffers);
+    let view = |name: &str, offset: u64, shape: [i64; 2]| {
+        let bytes = (shape[0] * shape[1] * 4) as u64;
+        buffers.view(
+            name,
+            offset,
+            bytes,
+            DType::F32.code(),
+            &shape,
+            &[shape[1], 1],
         )
     };
+    // Buffer của ca tiêm nằm ngoài arena; vẫn truyền khoảng cấm thật của arena để
+    // cổng khoảng cấm kiểm đúng danh sách như đường chạy thường.
+    let result = CallEnv::new(KernelPath::Ref, forbidden, &mut []).and_then(|mut env| {
+        let out = view("out", 0, [2, 2])?;
+        let a = view("a", 0, [2, 3])?;
+        let b = view("b", 24, [3, 2])?;
+        matmul(&mut env, &out, &a, &b)
+    });
     driver_failure_from_dispatch(result.expect_err("aliased out/a must be rejected by kernel"))
 }
 
@@ -822,30 +801,9 @@ fn report_size_hint(calls: &[LoweredCall]) -> usize {
     report_estimate.min(REPORT_RESERVE_CAP) as usize
 }
 
-/// Arena step trong khoảng runner forward (aliasing): `base` lấy sau
-/// lần truy cập trực tiếp cuối vào arena (vòng fill, nạp checkpoint) và chỉ hợp
-/// lệ tới lần truy cập trực tiếp kế tiếp. Trong khoảng đó mọi đọc/ghi arena
-/// đều đi qua `base` (kể cả callback snapshot, vòng huấn luyện và vòng decode);
-/// backward lấy lại con trỏ trước khi dùng.
-#[derive(Clone, Copy)]
-struct StepArena {
-    base: *mut c_void,
-    len: usize,
-}
-
-impl StepArena {
-    fn of(arena: &mut [u8]) -> Self {
-        let len = arena.len();
-        StepArena {
-            base: arena.as_mut_ptr() as *mut c_void,
-            len,
-        }
-    }
-
-    /// Khoảng (địa chỉ, số byte) của arena, cho danh sách khoảng cấm.
-    fn range(self) -> (usize, usize) {
-        (self.base as usize, self.len)
-    }
+/// Khoảng (địa chỉ, số byte) của arena, cho danh sách khoảng cấm.
+fn addr_range(arena: &[u8]) -> (usize, usize) {
+    (arena.as_ptr().addr(), arena.len())
 }
 
 /// Tài nguyên của runner, tạo một lần trước lần forward đầu. Trường giải phóng
@@ -861,16 +819,11 @@ struct RunnerResources {
     /// Xem [`wants_thread_pool`]. `run_step` nhận thread pool độc lập với
     /// PoolMemory paged.
     thread_pool: Option<ThreadPool>,
-    /// Khoảng cấm cho mọi lời gọi kernel của lần chạy này: chính vùng
-    /// arena step đã giữ chỗ, thêm khoảng view của pool khi có paged op
-    /// (như doc của runner paged): phép kiểm cấm chỉ so địa chỉ
-    /// struct descriptor (nằm trên stack của runner) nên việc truyền
-    /// khoảng pool vẫn qua đúng như wrapper đã chứng minh, còn
-    /// alias vật lý data của kv_cache với toán hạng arena do
-    /// PoolMemory::check_call trong wrapper checked lo (X-0230).
+    /// Khoảng cấm đặt descriptor cho kernel của pha update: arena step đã
+    /// giữ chỗ, thêm khoảng view của pool khi có paged op. Phép kiểm cấm chỉ so địa
+    /// chỉ struct descriptor; alias vật lý data của kv_cache với toán hạng arena do
+    /// PoolMemory::check_call lo (X-0230). Forward tự lập danh sách của nó.
     forbidden_base: Vec<(usize, usize)>,
-    /// `forbidden_base` cộng khoảng của `loop_scratch`: khoảng cấm của forward.
-    forbidden_forward: Vec<(usize, usize)>,
 }
 
 impl RunnerResources {
@@ -878,7 +831,7 @@ impl RunnerResources {
     fn open(
         prepared: &PreparedPlan,
         bindings: &[TensorBinding],
-        step: StepArena,
+        arena: &[u8],
     ) -> Result<Self, DriverFailure> {
         let thread_pool =
             // Không tạo được luồng nào (giới hạn của hệ thống) thì chạy tuần tự.
@@ -890,7 +843,7 @@ impl RunnerResources {
         } else {
             None
         };
-        let mut forbidden_base = vec![step.range()];
+        let mut forbidden_base = vec![addr_range(arena)];
         if let Some(pool) = &pool_memory {
             let view0 = pool.views().first().ok_or_else(|| {
                 DriverFailure::unregistered("paged pool memory has no views", false)
@@ -899,30 +852,21 @@ impl RunnerResources {
         }
         // Vòng huấn luyện hoặc vòng decode: cấp scratch của runner một lần trước
         // vòng, đúng cỡ `run_step` tự cấp (`run_step_scratch_bytes`), căn 64, và
-        // truyền cho mọi bước thay vì để runner cấp và xóa mỗi bước. Khoảng của
-        // nó vào khoảng cấm của forward như arena và view pool. Chạy một lần giữ
-        // đường cũ (ws null, runner tự cấp đúng cỡ này). Không cấp được thì cũng
+        // truyền cho mọi bước thay vì để runner cấp và xóa mỗi bước. Chạy một lần
+        // giữ đường cũ (ws rỗng, runner tự cấp đúng cỡ này). Không cấp được thì cũng
         // giữ đường cũ, để runner báo đúng lỗi như trước.
-        // SAFETY: step.base trỏ arena sống, ít nhất s_step_bytes; bindings mô tả
-        // đúng arena; hàm chỉ dựng descriptor và hỏi workspace.
-        let scratch_len = unsafe {
-            run_step_scratch_bytes(&prepared.plan, bindings, step.base, pool_memory.as_ref())
-        };
+        let scratch_len =
+            run_step_scratch_bytes(&prepared.plan, bindings, arena, pool_memory.as_ref())
+                .map_err(driver_failure_from_dispatch)?;
         recheck_scratch_budget(prepared, scratch_len)?;
-        let mut loop_scratch: Option<AlignedArena> = None;
-        let mut forbidden_forward = forbidden_base.clone();
-        if has_step_loop(prepared)
-            && let Some(mut region) = AlignedArena::zeroed(scratch_len, 64)
-        {
-            forbidden_forward.push((region.as_mut_ptr() as usize, scratch_len));
-            loop_scratch = Some(region);
-        }
+        let loop_scratch = has_step_loop(prepared)
+            .then(|| AlignedArena::zeroed(scratch_len, 64))
+            .flatten();
         Ok(RunnerResources {
             loop_scratch,
             pool_memory,
             thread_pool,
             forbidden_base,
-            forbidden_forward,
         })
     }
 }
@@ -1094,9 +1038,9 @@ impl Snapshot<'_> {
         self.discard();
     }
 
-    /// Callback `on_op_done` của runner, chạy giữa hai op; `step` là arena mà
+    /// Callback `on_op_done` của runner, chạy giữa hai op; `arena` là arena step mà
     /// runner đang chạy trên đó.
-    fn op_done(&mut self, step: StepArena, op_index: u32, dest_name: &str) {
+    fn op_done(&mut self, arena: &[u8], op_index: u32, dest_name: &str) {
         let prepared = self.prepared;
         let calls = &prepared.calls_snapshot;
         // KvWrite ngoại lệ: runner gọi callback MỘT lần
@@ -1153,15 +1097,6 @@ impl Snapshot<'_> {
         // Định dạng theo dtype đích qua helper chung với
         // đường grad: f32/bf16/f16 một chữ số thập phân
         // sau khi giải mã về f32; i32/i64 nguyên; bool/i8 0/1.
-        // Đọc qua view dựng lại từ `step.base` ở mỗi lần
-        // gọi, không giữ tham chiếu `arena` từ trước vòng chạy:
-        // runner ghi arena qua `step.base` giữa các lần gọi nên một
-        // `&[u8]` giữ từ trước sẽ bị vô hiệu theo Stacked/Tree Borrows.
-        // SAFETY: step.base = arena.as_mut_ptr() trỏ step.len byte
-        // còn sống suốt lời gọi runner; callback chạy giữa hai op
-        // nên không có ghi đồng thời; view chỉ sống trong lời gọi này.
-        let arena_view: &[u8] =
-            unsafe { std::slice::from_raw_parts(step.base as *const u8, step.len) };
         let indices_line =
             matches!(call, LoweredCall::Topk { indices, .. } if indices == dest_name);
         if self.defer {
@@ -1172,7 +1107,7 @@ impl Snapshot<'_> {
                 (rows * cols) as usize * dest_dtype.size_bytes()
             };
             let at = self.raw.len();
-            self.raw.extend_from_slice(&arena_view[base..base + len]);
+            self.raw.extend_from_slice(&arena[base..base + len]);
             self.pending.push(Pending::Value {
                 op_index,
                 indices: indices_line,
@@ -1187,7 +1122,7 @@ impl Snapshot<'_> {
             &mut self.text,
             call,
             indices_line,
-            arena_view,
+            arena,
             base,
             rows,
             cols,
@@ -1244,10 +1179,10 @@ impl<'a> PageOwners<'a> {
         })
     }
 
-    /// Gọi trong callback sau mỗi op đã xong; `step` là arena mà runner đang chạy trên đó.
+    /// Gọi trong callback sau mỗi op đã xong; `arena` là arena step mà runner đang chạy trên đó.
     /// Chỉ `paged_kv_write` được xét: kernel không đổi bảng của nó (chỉ đọc) và chưa op nào
     /// sau nó chạy, nên arena còn đúng nội dung bảng mà kernel đã đọc.
-    fn op_done(&mut self, step: StepArena, op_index: u32) {
+    fn op_done(&mut self, arena: &[u8], op_index: u32) {
         if self.conflict.is_some() {
             return;
         }
@@ -1257,10 +1192,6 @@ impl<'a> PageOwners<'a> {
         else {
             return;
         };
-        // SAFETY: như `Snapshot::op_done`: step.base trỏ step.len byte còn sống suốt lời
-        // gọi runner, callback chạy giữa hai op nên không có ghi đồng thời, view chỉ sống
-        // trong lời gọi này.
-        let arena: &[u8] = unsafe { std::slice::from_raw_parts(step.base as *const u8, step.len) };
         self.conflict = self.claim(arena, block_table).err();
     }
 
@@ -1320,11 +1251,7 @@ struct ForwardOutput {
 struct StepRunner<'a> {
     prepared: &'a PreparedPlan,
     bindings: &'a [TensorBinding],
-    step: StepArena,
-    resources: &'a RunnerResources,
-    /// Vùng của `resources.loop_scratch`; null và 0 khi runner tự cấp scratch.
-    loop_ws: *mut c_void,
-    loop_ws_bytes: usize,
+    resources: &'a mut RunnerResources,
     snapshot: Snapshot<'a>,
     /// Sống qua mọi lượt chạy plan nên trang của bảng cộng dồn; `None` khi không cần.
     page_owners: Option<PageOwners<'a>>,
@@ -1334,20 +1261,12 @@ impl<'a> StepRunner<'a> {
     fn new(
         prepared: &'a PreparedPlan,
         bindings: &'a [TensorBinding],
-        step: StepArena,
         resources: &'a mut RunnerResources,
     ) -> Self {
-        let (loop_ws, loop_ws_bytes): (*mut c_void, usize) = match resources.loop_scratch.as_mut() {
-            Some(region) => (region.as_mut_ptr() as *mut c_void, region.len()),
-            None => (std::ptr::null_mut(), 0),
-        };
         StepRunner {
             prepared,
             bindings,
-            step,
             resources,
-            loop_ws,
-            loop_ws_bytes,
             snapshot: Snapshot {
                 prepared,
                 tensor_offsets: first_offsets(&prepared.plan),
@@ -1371,6 +1290,7 @@ impl<'a> StepRunner<'a> {
     /// đoạn sau, và trả các token đã append. Còn lại: một lần forward như trước.
     fn run(
         mut self,
+        arena: &mut [u8],
         report: &mut String,
         optim_load: Option<train::OptimLoad>,
         cache_seq: Option<(&mut PagedPool, SeqHandle)>,
@@ -1389,6 +1309,7 @@ impl<'a> StepRunner<'a> {
         match (&prepared.train, &prepared.infer_decode) {
             (Some(train_plan), _) => {
                 let trained = self.run_training(
+                    arena,
                     train_plan,
                     optim_load,
                     &mut LiveReport {
@@ -1401,9 +1322,9 @@ impl<'a> StepRunner<'a> {
                 output.train = Some(trained);
             }
             (None, Some(decode)) => {
-                output.decode_tokens = Some(self.run_decode(decode, cache_seq)?);
+                output.decode_tokens = Some(self.run_decode(arena, decode, cache_seq)?);
             }
-            (None, None) => self.run_plan(&prepared.plan, None, true)?,
+            (None, None) => self.run_plan(arena, &prepared.plan, None, true)?,
         }
         let Snapshot { text, lines, .. } = self.snapshot;
         if looped {
@@ -1435,15 +1356,15 @@ impl<'a> StepRunner<'a> {
     /// `with_snapshot` tắt thì không dựng dòng snapshot nào (vòng lặp chỉ bật ở
     /// bước cuối). Callback luôn được truyền: nó còn ghi op cuối đã xong, để lỗi chỉ số
     /// nêu đúng op hỏng. Caller xoá hay cắt `snapshot` trước khi gọi.
-    /// `ready` là `step_plan` đã chuẩn bị sẵn trên `self.bindings` và arena này;
+    /// `ready` là `step_plan` đã chuẩn bị sẵn trên `self.bindings`;
     /// `None` thì chuẩn bị cho đúng lượt này.
     fn run_plan(
         &mut self,
+        arena: &mut [u8],
         step_plan: &StepPlan,
         ready: Option<&PreparedStep<'_>>,
         with_snapshot: bool,
     ) -> Result<(), DriverFailure> {
-        let step = self.step;
         // Sinh mã chỉ được bỏ ghi tensor trung gian khi không ai đọc đích của
         // từng op (dòng snapshot, trừ `--no-tensors`) và không ai đọc arena sau
         // lượt chạy ngoài các op (backward, vòng sinh token).
@@ -1454,37 +1375,32 @@ impl<'a> StepRunner<'a> {
         let snapshot = &mut self.snapshot;
         let page_owners = &mut self.page_owners;
         let mut last_done: Option<u32> = None;
-        let mut on_op_done = |op_index: u32, dest_name: &str| {
+        let mut on_op_done = |op_index: u32, dest_name: &str, arena: &[u8]| {
             last_done = Some(op_index);
             if let Some(owners) = page_owners.as_mut() {
-                owners.op_done(step, op_index);
+                owners.op_done(arena, op_index);
             }
             if with_snapshot {
-                snapshot.op_done(step, op_index, dest_name);
+                snapshot.op_done(arena, op_index, dest_name);
             }
         };
+        let resources = &mut *self.resources;
+        // Rỗng thì runner tự cấp scratch.
+        let ws: &mut [u8] = resources.loop_scratch.as_deref_mut().unwrap_or_default();
         let opts = StepRunOptions {
-            pool: self.resources.pool_memory.as_ref(),
-            thread_pool: self.resources.thread_pool.as_ref(),
+            pool: resources.pool_memory.as_mut(),
+            thread_pool: resources.thread_pool.as_ref(),
             on_op_done: Some(&mut on_op_done),
         };
-        // SAFETY: step.base trỏ arena sống suốt lời gọi; pool, thread pool và
-        // callback sống tới hết lời gọi; forbidden_forward gồm arena, view của
-        // pool khi có pool và scratch của vòng khi có. loop_ws (khi khác null)
-        // trỏ `loop_scratch` căn 64, đủ loop_ws_bytes byte, sống lâu hơn runner
-        // này và không giao vùng descriptor nào.
-        let result = unsafe {
-            let forbidden = &self.resources.forbidden_forward;
-            match ready {
-                Some(ready) => {
-                    ready.set_discard_unobserved(discard_unobserved);
-                    ready.run(forbidden, self.loop_ws, self.loop_ws_bytes, opts)
-                }
-                None => {
-                    let once = PreparedStep::new(step_plan, self.bindings, step.base);
-                    once.set_discard_unobserved(discard_unobserved);
-                    once.run(forbidden, self.loop_ws, self.loop_ws_bytes, opts)
-                }
+        let result = match ready {
+            Some(ready) => {
+                ready.set_discard_unobserved(discard_unobserved);
+                ready.run(arena, ws, opts)
+            }
+            None => {
+                let once = PreparedStep::new(step_plan, self.bindings);
+                once.set_discard_unobserved(discard_unobserved);
+                once.run(arena, ws, opts)
             }
         };
         // Đụng trang xảy ra ở một op đã xong, trước mọi lỗi của op sau nó: báo trước.
@@ -1505,13 +1421,8 @@ impl<'a> StepRunner<'a> {
             DispatchError::KernelStatus {
                 status: mll_backend_cpu::ffi::MLL_E_INDEX,
                 ..
-            } => {
-                // SAFETY: step.base trỏ step.len byte còn sống; runner đã trả về nên
-                // không ai ghi, view chỉ sống trong nhánh này.
-                let arena = unsafe { std::slice::from_raw_parts(step.base as *const u8, step.len) };
-                index_error::describe(self.prepared, step_plan, self.bindings, arena, last_done)
-                    .unwrap_or_else(|| driver_failure_from_dispatch(e))
-            }
+            } => index_error::describe(self.prepared, step_plan, self.bindings, arena, last_done)
+                .unwrap_or_else(|| driver_failure_from_dispatch(e)),
             other => driver_failure_from_dispatch(other),
         })
     }
@@ -1520,12 +1431,13 @@ impl<'a> StepRunner<'a> {
     /// giữ của bước cuối.
     fn run_training(
         &mut self,
+        arena: &mut [u8],
         train_plan: &train::TrainPlan,
         optim_load: Option<train::OptimLoad>,
         live: &mut LiveReport<'_>,
         #[cfg(feature = "fault-injection")] inject_update_error: bool,
     ) -> Result<train::TrainOutput, DriverFailure> {
-        let (prepared, step) = (self.prepared, self.step);
+        let prepared = self.prepared;
         // Optimizer sửa mọi field thực nhận gradient, kể cả dữ liệu quên khai
         // `input`: nêu tên để người dùng thấy.
         let names: Vec<&str> = train_plan.param_names().collect();
@@ -1541,50 +1453,46 @@ impl<'a> StepRunner<'a> {
                 Some(save) => save_checkpoint(prepared, save, arena, state),
                 None => Ok(String::new()),
             };
-        let (bindings, resources) = (self.bindings, self.resources);
-        // SAFETY: step.base trỏ arena sống hết vòng huấn luyện, không đổi địa chỉ.
-        let ready = unsafe { PreparedStep::new(&prepared.plan, bindings, step.base) };
-        let mut forward = |with_snapshot: bool| {
+        let bindings = self.bindings;
+        let forbidden_base = self.resources.forbidden_base.clone();
+        let ready = PreparedStep::new(&prepared.plan, bindings);
+        let mut forward = |arena: &mut [u8], with_snapshot: bool| {
             self.snapshot.clear();
-            self.run_plan(&prepared.plan, Some(&ready), with_snapshot)
+            self.run_plan(arena, &prepared.plan, Some(&ready), with_snapshot)
         };
-        // SAFETY: step.base lấy sau lần truy cập trực tiếp cuối vào arena
-        // (vòng fill, nạp checkpoint); trong lời gọi arena chỉ được truy
-        // cập qua nó; bindings là binding prepare dùng để dựng train_plan.
-        unsafe {
-            train::run(
-                train_plan,
-                &prepared.plan,
-                bindings,
-                &prepared.shapes,
-                step.base,
-                step.len,
-                &resources.forbidden_base,
-                &mut forward,
-                &mut |lines| live.print(lines),
-                &mut save,
-                optim_load,
-                #[cfg(feature = "fault-injection")]
-                inject_update_error,
-            )
-        }
+        train::run(
+            train_plan,
+            &prepared.plan,
+            bindings,
+            &prepared.shapes,
+            arena,
+            &forbidden_base,
+            &mut forward,
+            &mut |lines| live.print(lines),
+            &mut save,
+            optim_load,
+            #[cfg(feature = "fault-injection")]
+            inject_update_error,
+        )
     }
 
     /// Vòng decode (`decode.rs`), trả các token đã append. Snapshot của đoạn
     /// trước vòng được giữ, rồi mỗi bước của thân cắt về đúng sau đoạn đó.
     fn run_decode(
         &mut self,
+        arena: &mut [u8],
         decode: &InferDecode,
         cache_seq: Option<(&mut PagedPool, SeqHandle)>,
     ) -> Result<Vec<i64>, DriverFailure> {
-        let (prepared, step) = (self.prepared, self.step);
+        let prepared = self.prepared;
         // Độ dài và số dòng của snapshot ngay trước bước đầu.
         let mut body_mark: Option<(usize, usize)> = None;
         let bindings = self.bindings;
         // Thân mang trạng thái có eos dựng snapshot ở mọi bước (chạy lại sẽ
         // cộng dồn) nhưng chỉ giữ bước dừng: hoãn định dạng tới lúc đó.
         let deferred = decode.stateful && decode.eos.is_some();
-        let mut forward = |part: decode::Part,
+        let mut forward = |arena: &mut [u8],
+                           part: decode::Part,
                            step_plan: &StepPlan,
                            ready: Option<&PreparedStep<'_>>,
                            with_snapshot: bool| {
@@ -1596,23 +1504,17 @@ impl<'a> StepRunner<'a> {
                 self.snapshot.flush();
             }
             self.snapshot.defer = deferred && part == decode::Part::Step;
-            self.run_plan(step_plan, ready, with_snapshot)
+            self.run_plan(arena, step_plan, ready, with_snapshot)
         };
-        // SAFETY: step.base lấy sau lần truy cập trực tiếp cuối vào
-        // arena (vòng fill, nạp checkpoint); trong lời gọi arena chỉ
-        // được truy cập qua nó.
-        let tokens = unsafe {
-            decode::run(
-                decode,
-                &prepared.plan,
-                bindings,
-                prepared.calls_snapshot.len(),
-                step.base,
-                step.len,
-                cache_seq,
-                &mut forward,
-            )
-        }?;
+        let tokens = decode::run(
+            decode,
+            &prepared.plan,
+            bindings,
+            prepared.calls_snapshot.len(),
+            arena,
+            cache_seq,
+            &mut forward,
+        )?;
         self.snapshot.flush();
         Ok(tokens)
     }
@@ -1626,9 +1528,8 @@ impl<'a> StepRunner<'a> {
 /// execute khác (không in báo cáo).
 /// Có danh sách tên: chỉ các tên đó, theo thứ tự danh sách; có
 /// optimizer thì state của các tham số được lưu (`optimizer_state`) nối sau
-/// (thứ tự cố định, xem `train.rs`). Mọi data ghi thẳng từ `arena` (lấy lại sau
-/// mọi truy cập qua `StepArena`) và vùng session: phần kiểm R-0111 lúc mở phiên không
-/// tính bộ nhớ nào cho lúc lưu.
+/// (thứ tự cố định, xem `train.rs`). Mọi data ghi thẳng từ `arena` và vùng session:
+/// phần kiểm R-0111 lúc mở phiên không tính bộ nhớ nào cho lúc lưu.
 fn save_checkpoint(
     prepared: &PreparedPlan,
     save: &CheckpointIo,

@@ -3,3 +3,7 @@ name = "mll-core"
 edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
+
+# Phần trước của compiler không gọi kernel: cấm hẳn `unsafe`.
+[lints.rust]
+unsafe_code = "forbid"

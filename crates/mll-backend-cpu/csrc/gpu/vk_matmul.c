@@ -218,8 +218,9 @@ static int vkm_has_extension(const mll_VkExtensionProperties *extensions, uint32
  * - max_buffer: min của maxBufferSize (VK_KHR_maintenance4) và maxMemoryAllocationSize
  *   (VK_KHR_maintenance3), vì mỗi buffer nằm trọn trong một lần cấp phát. Trị 0 là driver không điền.
  * Instance phải bật VK_KHR_get_physical_device_properties2. Không hỏi được thì giữ trị đang có.
+ * info->denorm_preserve_f32 ghi lại lời khai về số dưới chuẩn; không hỏi được thì để nguyên.
  */
-static void vkm_query_properties(vkm_ctx *c) {
+static void vkm_query_properties(vkm_ctx *c, mll_vk_info *info) {
     mll_VkExtensionProperties extensions[VKM_MAX_EXTENSIONS];
     mll_VkPhysicalDeviceFloatControlsProperties floats = {0};
     mll_VkPhysicalDeviceMaintenance3Properties alloc = {0};
@@ -228,6 +229,7 @@ static void vkm_query_properties(vkm_ctx *c) {
     mll_PFN_vkGetPhysicalDeviceProperties2KHR query;
     uint32_t count = VKM_MAX_EXTENSIONS;
     int32_t r = vkEnumerateDeviceExtensionProperties(c->physical, NULL, &count, extensions);
+    int has_floats;
 
     if (r != MLL_VK_SUCCESS && r != MLL_VK_INCOMPLETE) {
         return;
@@ -238,7 +240,8 @@ static void vkm_query_properties(vkm_ctx *c) {
         return;
     }
     props.sType = MLL_VK_ST_PHYSICAL_DEVICE_PROPERTIES_2;
-    if (vkm_has_extension(extensions, count, "VK_KHR_shader_float_controls")) {
+    has_floats = vkm_has_extension(extensions, count, "VK_KHR_shader_float_controls");
+    if (has_floats) {
         floats.sType = MLL_VK_ST_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
         floats.pNext = props.pNext;
         props.pNext = &floats;
@@ -254,6 +257,12 @@ static void vkm_query_properties(vkm_ctx *c) {
         props.pNext = &buffer;
     }
     query(c->physical, &props);
+    /* Danh sách extension bị cắt (MLL_VK_INCOMPLETE) mà không thấy thì vẫn là chưa biết. */
+    if (floats.shaderDenormPreserveFloat32 != 0u) {
+        info->denorm_preserve_f32 = MLL_VK_DENORM_PRESERVE;
+    } else if (has_floats || r == MLL_VK_SUCCESS) {
+        info->denorm_preserve_f32 = MLL_VK_DENORM_NOT_DECLARED;
+    }
     /* CPU đang đọc số dưới chuẩn là 0 (DAZ) thì shader cũng không giữ chúng. */
     c->denorm_preserve =
         floats.shaderDenormPreserveFloat32 != 0u && !mll_fp_daz_enabled();
@@ -420,7 +429,7 @@ static mll_status vkm_init(vkm_ctx *c, mll_vk_info *info, mll_vk_error *err) {
     c->max_buffer = UINT64_MAX;
     c->max_alloc = UINT64_MAX;
     if (instance.enabledExtensionCount != 0u) {
-        vkm_query_properties(c);
+        vkm_query_properties(c, info);
     }
     info->max_buffer_bytes = c->max_buffer;
     device.enabledExtensionCount = c->denorm_preserve != 0 ? 1u : 0u;

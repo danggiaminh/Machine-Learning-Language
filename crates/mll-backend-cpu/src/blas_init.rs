@@ -1289,7 +1289,7 @@ pub(crate) unsafe fn matmul_pair_two(
 ///   chưa trả mã; `lock_pair` tuần tự hoá post → chờ của các bên gọi `matmul_rows_pair`; job chép
 ///   descriptor theo giá trị, worker lấy job ra khỏi khe trước khi chạy và chỉ nhận việc mới sau khi
 ///   trả mã; bên đưa việc luôn chờ mã trước khi trả.
-/// - Thứ tự khoá: OPENBLAS_GATE (dispatch) → PAIR → SLOT. Worker chỉ khoá SLOT và không gọi C khi giữ
+/// - Thứ tự khoá: OPENBLAS_GATE (kernel_call) → PAIR → SLOT. Worker chỉ khoá SLOT và không gọi C khi giữ
 ///   khoá nào, nên không có chu trình.
 /// - Không phục hồi được: worker chết thì mọi `post` sau trả false, dispatch chạy tuần tự.
 /// - Chi phí: mỗi cặp hai lần khoá và hai lần đánh thức futex.
@@ -1718,7 +1718,7 @@ pub fn delta_kb(before_kb: u64, after_kb: u64) -> Option<i64> {
 /// 2. Ngược lại ủy quyền [`classify_delta`] cho (ΔVmSize, ΔVmData) đúng như trước.
 ///
 /// Thuần túy trên (VmLck của V1, hai Δ); không đọc /proc, không gọi hệ thống. Hạng Fail
-/// (terminal, vì OpenBLAS đã được gọi) do [`check_delta`] quyết, không nằm ở đây.
+/// (terminal, vì OpenBLAS đã được gọi) do `check_delta` quyết, không nằm ở đây.
 pub const fn classify_post_warmup(
     v1_vmlck_kb: u64,
     dsize: Option<i64>,
@@ -1835,6 +1835,7 @@ mod imp {
     /// Số lần thử lại tối đa khi `read` gặp EINTR: vòng đọc có cận.
     const MAX_EINTR: u32 = 16;
 
+    // SAFETY: nguyên mẫu chép theo glibc x86_64 và OpenBLAS; điều kiện từng lời gọi ghi tại nơi gọi.
     unsafe extern "C" {
         fn getrlimit(resource: c_int, rlim: *mut RLimit) -> c_int;
         fn mmap(

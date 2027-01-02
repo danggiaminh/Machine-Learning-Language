@@ -6,16 +6,17 @@
 //! `harness = false` (Cargo.toml): libtest chạy ca trên nhiều luồng, mà
 //! `blas_init::init` chỉ nhận tiến trình đúng 1 luồng. File này dùng `main`
 //! riêng (mẫu tests/matmul_runtime_shapes.rs): init BLAS trên luồng chính
-//! trước mọi việc khác, rồi chạy tuần tự sáu ca qua `catch_unwind`. Init hỏng
+//! trước mọi việc khác, rồi chạy tuần tự các ca qua `catch_unwind`. Init hỏng
 //! thì in FAIL và thoát mã 2; ca hỏng thì in `FAIL tên: lý do`, thoát mã 1 cuối
 //! lượt. Chỉ `main` gọi `blas_init::init`.
 
 use mll_backend_cpu::blas_init::{WarmupBuffer, init as blas_init};
 use mll_backend_cpu::dispatch::{
     BINARY_PARALLEL_MIN_NUMEL, DispatchError, PreparedStep, StepRunOptions, TensorBinding,
-    require_blas_ready, run_step,
+    require_blas_ready, run_step, safe,
 };
 use mll_backend_cpu::paged_pool::PoolMemory;
+use mll_backend_cpu::region::{AlignedArena, ProbeRegion};
 use mll_backend_cpu::thread_pool::ThreadPool;
 use mll_core::dtype::DType;
 use mll_core::plan::planner::{
@@ -1877,6 +1878,135 @@ fn prepared_step_runs_again_on_new_data() {
     assert_eq!(seen[..3], seen[3..], "hai lượt cùng dãy callback");
 }
 
+/// Bản sao của `bytes` ở địa chỉ căn 64, lùi vào `shift` byte.
+fn aligned_copy(bytes: &[u8], shift: usize) -> AlignedArena {
+    let mut arena = AlignedArena::zeroed(bytes.len() + shift, 64).expect("cấp được");
+    arena[shift..].copy_from_slice(bytes);
+    arena
+}
+
+/// Ca 7: API an toàn cho cùng byte với bản con trỏ trên mọi loại op, với scratch tự cấp lẫn
+/// scratch của bên gọi, trên hai arena khác địa chỉ, gọi từ luồng không phải luồng init BLAS.
+fn safe_step_matches_raw_bits() {
+    std::thread::spawn(|| {
+        for row in all_rows() {
+            let (plan, bindings, who) = (&row.plan, &row.bindings[..], row.name);
+            let mut raw = aligned_copy(&row.arena, 0);
+            run_default(plan, bindings, &mut raw).unwrap_or_else(|e| panic!("[{who}] thô: {e:?}"));
+
+            let mut first = aligned_copy(&row.arena, 0);
+            let mut second = aligned_copy(&row.arena, 0);
+            let probe = ProbeRegion::new(plan.s_step_bytes).expect("vùng hỏi");
+            let bytes = safe::run_step_scratch_bytes(plan, bindings, &probe, None)
+                .unwrap_or_else(|e| panic!("[{who}] hỏi scratch: {e:?}"));
+            let on_arena = safe::run_step_scratch_bytes(plan, bindings, &first[..], None);
+            assert_eq!(
+                on_arena.ok(),
+                Some(bytes),
+                "[{who}] scratch theo arena thật"
+            );
+
+            let step = safe::PreparedStep::new(plan, bindings);
+            step.run(&mut first, &mut [], safe::StepRunOptions::default())
+                .unwrap_or_else(|e| panic!("[{who}] scratch tự cấp: {e:?}"));
+            let mut ws = AlignedArena::zeroed(bytes, 64).expect("cấp được");
+            step.run(&mut second, &mut ws, safe::StepRunOptions::default())
+                .unwrap_or_else(|e| panic!("[{who}] scratch bên gọi: {e:?}"));
+            assert!(first[..] == raw[..], "[{who}] lệch byte, scratch tự cấp");
+            assert!(second[..] == raw[..], "[{who}] lệch byte, scratch bên gọi");
+        }
+    })
+    .join()
+    .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+}
+
+/// Ca 8: plan paged qua `&mut PoolMemory`: arena, pool và dãy callback như bản con trỏ; callback
+/// thấy byte mà op vừa ghi.
+fn safe_step_paged_matches_raw() {
+    let plan = paged_plan(true, true);
+    let bindings = paged_bindings(&plan);
+    let template = paged_arena(&plan);
+    let raw_pool = PoolMemory::create(4096).expect("pool");
+    let (raw_arena, raw_bytes, raw_seen) = run_paged(&raw_pool, &plan, &bindings, &template);
+
+    let mut pool = PoolMemory::create(4096).expect("pool");
+    let mut arena = aligned_copy(&template, 0);
+    let out = tensor_off(&plan, "out");
+    let mut seen = Vec::new();
+    let mut out_seen = Vec::new();
+    let mut record = |op: u32, name: &str, bytes: &[u8]| {
+        seen.push((op, name.to_string()));
+        out_seen.push(bytes[out..out + 8].to_vec());
+    };
+    let opts = safe::StepRunOptions {
+        pool: Some(&mut pool),
+        thread_pool: None,
+        on_op_done: Some(&mut record),
+    };
+    safe::run_step(&plan, &bindings, &mut arena, &mut [], opts).expect("runner paged phải Ok");
+    assert_eq!(seen, raw_seen);
+    assert!(arena[..] == raw_arena[..], "arena lệch byte");
+    assert!(pool_bytes(&pool) == raw_bytes, "pool lệch byte");
+    assert_eq!(out_seen[0], template[out..out + 8], "trước paged_attn");
+    assert_eq!(out_seen[1], arena[out..out + 8], "sau paged_attn");
+}
+
+/// Ca 9: vùng sai bị chối trước op đầu tiên, arena còn nguyên.
+fn safe_step_refuses_bad_regions() {
+    let row = row_matmul_autocast();
+    let len = row.plan.s_step_bytes as usize;
+    let calls = std::cell::Cell::new(0);
+    let attempt = |arena: &mut [u8], ws: &mut [u8]| {
+        let before = arena.to_vec();
+        let mut count = |_: u32, _: &str, _: &[u8]| calls.set(calls.get() + 1);
+        let opts = safe::StepRunOptions {
+            on_op_done: Some(&mut count),
+            ..Default::default()
+        };
+        let result = safe::run_step(&row.plan, &row.bindings, arena, ws, opts);
+        assert!(arena[..] == before[..], "arena bị ghi dù vùng sai");
+        match result {
+            Err(DispatchError::DescriptorInsideArena { detail }) => detail,
+            other => panic!("kỳ vọng DescriptorInsideArena, được {other:?}"),
+        }
+    };
+    let mut ws = AlignedArena::zeroed(1 << 16, 64).expect("cấp được");
+    let mut good = aligned_copy(&row.arena, 0);
+    let mut shifted = aligned_copy(&row.arena, 4);
+
+    let short = attempt(&mut good[..len - 1], &mut ws);
+    assert!(short.contains("step arena holds"), "{short}");
+    let empty = attempt(&mut [], &mut ws);
+    assert!(empty.contains("step arena holds 0 bytes"), "{empty}");
+    let crooked = attempt(&mut shifted[4..], &mut ws);
+    assert!(crooked.contains("step arena is not aligned"), "{crooked}");
+    let crooked_ws = attempt(&mut good, &mut ws[8..]);
+    assert!(
+        crooked_ws.contains("workspace is not aligned"),
+        "{crooked_ws}"
+    );
+    assert_eq!(calls.get(), 0, "callback chạy dù vùng sai");
+
+    let query = safe::run_step_scratch_bytes(&row.plan, &row.bindings, &good[..len - 1], None);
+    assert!(query.is_err(), "hỏi scratch trên arena ngắn: {query:?}");
+    let opts = safe::StepRunOptions::default();
+    match safe::run_step(&row.plan, &row.bindings, &mut good, &mut ws[..64], opts) {
+        Err(DispatchError::WorkspaceTooSmall { needed, provided }) => {
+            assert!(needed > 64 && provided <= 64, "{needed} {provided}");
+        }
+        other => panic!("kỳ vọng WorkspaceTooSmall, được {other:?}"),
+    }
+
+    let plan = paged_plan(true, false);
+    let mut arena = aligned_copy(&paged_arena(&plan), 0);
+    let opts = safe::StepRunOptions::default();
+    let missing = safe::run_step(&plan, &paged_bindings(&plan), &mut arena, &mut [], opts);
+    assert!(
+        matches!(missing, Err(DispatchError::PagedPoolMissing { .. })),
+        "{missing:?}"
+    );
+}
+
 fn main() {
     // Init BLAS trên luồng chính của tiến trình đúng 1 luồng, trước mọi việc khác.
     let mut warm = WarmupBuffer::new();
@@ -1892,7 +2022,13 @@ fn main() {
         std::process::exit(2);
     }
 
-    let cases: [(&str, fn()); 6] = [
+    let cases: [(&str, fn()); 9] = [
+        ("safe_step_matches_raw_bits", safe_step_matches_raw_bits),
+        ("safe_step_paged_matches_raw", safe_step_paged_matches_raw),
+        (
+            "safe_step_refuses_bad_regions",
+            safe_step_refuses_bad_regions,
+        ),
         (
             "prepared_step_runs_again_on_new_data",
             prepared_step_runs_again_on_new_data,

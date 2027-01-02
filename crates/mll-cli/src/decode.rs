@@ -29,15 +29,15 @@
 //! gì ngoài chuỗi snapshot. Cổng output giữ slot arena trong ngân sách, token
 //! nằm ở bộ đệm riêng.
 //!
-//! Con trỏ: `step_base` do caller lấy sau lần truy cập trực tiếp cuối vào
-//! arena step; trong vòng mọi đọc ghi arena (forward, đọc `next`, ghi
-//! `s.last`, `s.pos` và ô của cache, chép `carry`) đều qua nó.
+//! Arena step là một lát mượn độc quyền: [`run`] đọc ghi nó giữa hai lần forward
+//! (đọc `next`, ghi `s.last`, `s.pos` và ô của cache, chép `carry`) và cho mỗi
+//! lần forward mượn lại.
 
 use std::collections::HashSet;
-use std::ffi::c_void;
 use std::ops::Range;
 
-use mll_backend_cpu::dispatch::{PreparedStep, TensorBinding};
+use mll_backend_cpu::dispatch::TensorBinding;
+use mll_backend_cpu::dispatch::safe::PreparedStep;
 use mll_core::paged::{PagedPool, SeqHandle};
 use mll_core::plan::{CopyInsertion, CopyOperand, CopyTiming, EffectiveMatmul, StepPlan};
 
@@ -176,37 +176,44 @@ fn token_slot(plan: &StepPlan, name: &str, arena_len: usize) -> Result<usize, Dr
     Ok(start)
 }
 
-/// Chạy vòng decode và trả các token đã append theo thứ tự.
+/// Token i64 ở offset byte `at` (từ [`token_slot`] hay ô khối, đã kiểm trong arena).
+fn token_at(arena: &[u8], at: usize) -> i64 {
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&arena[at..at + 8]);
+    i64::from_ne_bytes(bytes)
+}
+
+fn put_token(arena: &mut [u8], at: usize, token: i64) {
+    arena[at..at + 8].copy_from_slice(&token.to_ne_bytes());
+}
+
+/// Một lần forward của một đoạn plan: `(arena, part, segment, ready, with_snapshot)`.
+pub(crate) type Forward<'a> = dyn FnMut(&mut [u8], Part, &StepPlan, Option<&PreparedStep<'_>>, bool) -> Result<(), DriverFailure>
+    + 'a;
+
+/// Chạy vòng decode trên arena step và trả các token đã append theo thứ tự.
 ///
 /// `cache_seq` là pool và sequence đã giữ chỗ cho `decode.cache`; caller trả chỗ
 /// sau khi hàm này về, kể cả khi lỗi.
 ///
-/// `call_count` là số lời gọi của plan (`op_index` chạy `0..call_count`).
-/// Một lần forward của một đoạn plan: `(part, segment, ready, with_snapshot)`.
-pub(crate) type Forward<'a> =
-    dyn FnMut(Part, &StepPlan, Option<&PreparedStep<'_>>, bool) -> Result<(), DriverFailure> + 'a;
-
-/// `forward(part, segment, ready, with_snapshot)` chạy một lần forward của `segment`
-/// trên arena step; snapshot do caller giữ, chỉ dựng khi `with_snapshot`. Lỗi
-/// trả nguyên chẩn đoán, caller thêm dump pool khi lỗi dừng session.
+/// `bindings` là binding của `plan`; đoạn chạy lặp được chuẩn bị một lần
+/// ([`PreparedStep`]) rồi đưa lại cho `forward`. `call_count` là số lời gọi của plan
+/// (`op_index` chạy `0..call_count`).
 ///
-/// # Safety
-/// `bindings` là binding của `plan` trên arena này; đoạn chạy lặp được chuẩn bị
-/// một lần ([`PreparedStep`]) rồi đưa lại cho `forward`.
-/// `step_base` trỏ arena step đã giữ chỗ, ít nhất `arena_len` byte và ít nhất
-/// `plan.s_step_bytes` byte, sống suốt lời gọi; trong lời gọi arena step chỉ
-/// được truy cập qua `step_base` (kể cả trong `forward`).
+/// `forward` chạy một lần forward của `segment` trên arena step; snapshot do caller
+/// giữ, chỉ dựng khi `with_snapshot`. Lỗi trả nguyên chẩn đoán, caller thêm dump
+/// pool khi lỗi dừng session.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn run(
+pub(crate) fn run(
     decode: &InferDecode,
     plan: &StepPlan,
     bindings: &[TensorBinding],
     call_count: usize,
-    step_base: *mut c_void,
-    arena_len: usize,
+    arena: &mut [u8],
     cache_seq: Option<(&mut PagedPool, SeqHandle)>,
     forward: &mut Forward<'_>,
 ) -> Result<Vec<i64>, DriverFailure> {
+    let arena_len = arena.len();
     let next_offset = token_slot(plan, &decode.next_name, arena_len)?;
     let member_slot = |name: &Option<String>| {
         name.as_deref()
@@ -306,70 +313,50 @@ pub(crate) unsafe fn run(
     let body = segment(plan, start..end);
     let after = (end < calls).then(|| segment(plan, end..calls));
 
-    let token_at = |offset: usize| -> *mut i64 {
-        // SAFETY: offset từ `token_slot` nên 8 byte nằm trong arena.
-        unsafe { (step_base as *mut u8).add(offset) as *mut i64 }
-    };
     if let Some(before) = &before {
-        forward(Part::Once, before, None, true)?;
+        forward(arena, Part::Once, before, None, true)?;
     }
     // Các ô dưới đây ghi sau đoạn trước vòng (đoạn đó không đọc được `s.last`).
     // Prepare cho chúng sống từ op 0, nên không bản copy autocast nào, kể cả
     // trong thân, chung byte với chúng.
     if let Some(feed) = &feed {
-        // SAFETY: offset đã kiểm bằng `slot` trên đúng arena này; không op nào
-        // chạy đồng thời.
-        unsafe { feed.reset(step_base as *mut u8) };
+        feed.reset(arena);
     }
     let prompt = decode.prompt.as_deref().unwrap_or_default();
     // Không token nào phải nạp thì không có bản khối (`prefill::block_calls`).
     if let (Some(block), Some(feed)) = (&decode.block, &mut feed) {
         let prefill = segment(plan, block.ops.clone());
-        // SAFETY: theo `# Safety` của hàm; binding và arena không đổi suốt lời gọi.
-        let ready = unsafe { PreparedStep::new(&prefill, bindings, step_base) };
+        let ready = PreparedStep::new(&prefill, bindings);
         for at in block.starts(prompt.len() - 1) {
             for (row, &token) in prompt[at..at + block.rows].iter().enumerate() {
                 let position = i64::try_from(at + row).unwrap_or(i64::MAX);
                 for (offset, value) in [(block_last, token), (block_pos, position)] {
                     if let Some(offset) = offset {
-                        // SAFETY: ô khối có `rows` phần tử i64 trong arena
-                        // (`block_slot`); không ghi đồng thời.
-                        unsafe { std::ptr::write_unaligned(token_at(offset + row * 8), value) };
+                        put_token(arena, offset + row * 8, value);
                     }
                 }
             }
-            // SAFETY: như `reset`.
-            unsafe { feed.advance_block(step_base as *mut u8, at)? };
-            forward(Part::Step, &prefill, Some(&ready), false)?;
+            feed.advance_block(arena, at)?;
+            forward(arena, Part::Step, &prefill, Some(&ready), false)?;
         }
     }
     // Đưa token `token` ở vị trí `pos` vào thân: `s.last`, `s.pos` và ô của cache.
-    let mut set_token = |token: i64, pos: usize| -> Result<(), DriverFailure> {
+    let mut set_token = |arena: &mut [u8], token: i64, pos: usize| -> Result<(), DriverFailure> {
         let position = i64::try_from(pos).unwrap_or(i64::MAX);
         for (offset, value) in [(last_offset, token), (pos_offset, position)] {
             if let Some(offset) = offset {
-                // SAFETY: 8 byte trong arena (xem `token_at`); không ghi đồng thời.
-                unsafe { std::ptr::write_unaligned(token_at(offset), value) };
+                put_token(arena, offset, value);
             }
         }
         match &mut feed {
-            // SAFETY: như `reset`.
-            Some(feed) => unsafe { feed.advance(step_base as *mut u8) },
+            Some(feed) => feed.advance(arena),
             None => Ok(()),
         }
     };
-    let carry_over = || {
+    // Không ô đích nào chạm ô nguồn nào (kiểm ở trên) nên thứ tự chép không đổi kết quả.
+    let carry_over = |arena: &mut [u8]| {
         for &(to, from, len) in &moves {
-            // SAFETY: hai khoảng nằm trong arena (`slot`) và rời nhau (kiểm ở
-            // trên, không ô đích nào chạm ô nguồn nào nên thứ tự chép không
-            // đổi kết quả); không op nào chạy đồng thời.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (step_base as *const u8).add(from),
-                    (step_base as *mut u8).add(to),
-                    len,
-                );
-            }
+            arena.copy_within(from..from + len, to);
         }
     };
     // Vị trí của `s.last` ở bước 0. Không prompt thì không op nào đọc hai ô.
@@ -383,15 +370,14 @@ pub(crate) unsafe fn run(
                     Some(stop) if !decode.stateful => segment(plan, start..stop),
                     _ => segment(plan, start..end),
                 };
-                // SAFETY: theo `# Safety` của hàm; binding và arena không đổi.
-                let ready = unsafe { PreparedStep::new(&prefill, bindings, step_base) };
+                let ready = PreparedStep::new(&prefill, bindings);
                 for (at, &token) in prompt[..pos].iter().enumerate() {
-                    set_token(token, at)?;
-                    forward(Part::Step, &prefill, Some(&ready), false)?;
-                    carry_over();
+                    set_token(arena, token, at)?;
+                    forward(arena, Part::Step, &prefill, Some(&ready), false)?;
+                    carry_over(arena);
                 }
             }
-            set_token(prompt_last, pos)?;
+            set_token(arena, prompt_last, pos)?;
         }
         None if last_offset.is_some() || pos_offset.is_some() => {
             return Err(unsupported(
@@ -401,15 +387,13 @@ pub(crate) unsafe fn run(
         None => {}
     }
     let mut tokens: Vec<i64> = Vec::with_capacity(decode.count as usize);
-    // SAFETY: theo `# Safety` của hàm; binding và arena không đổi suốt vòng.
-    let ready = unsafe { PreparedStep::new(&body, bindings, step_base) };
+    let ready = PreparedStep::new(&body, bindings);
     for t in 0..decode.count {
         ready.set_sample_seed_shift(t.wrapping_mul(SEED_STEP));
         let last_step = t + 1 == decode.count;
         let with_snapshot = last_step || (decode.stateful && decode.eos.is_some());
-        forward(Part::Step, &body, Some(&ready), with_snapshot)?;
-        // SAFETY: 8 byte trong arena (xem `token_at`); forward đã xong.
-        let next = unsafe { std::ptr::read_unaligned(token_at(next_offset)) };
+        forward(arena, Part::Step, &body, Some(&ready), with_snapshot)?;
+        let next = token_at(arena, next_offset);
         tokens.push(next);
         let stop = decode
             .eos
@@ -418,17 +402,17 @@ pub(crate) unsafe fn run(
             // Thân không mang trạng thái (`with_snapshot` tắt khi có eos): chạy
             // lại đúng bước này với snapshot bật cho kết quả trùng. K, V được ghi
             // lại vào đúng chỗ cũ của cache.
-            forward(Part::Step, &body, Some(&ready), true)?;
+            forward(arena, Part::Step, &body, Some(&ready), true)?;
         }
         if stop || last_step {
             break;
         }
         pos += 1;
-        set_token(next, pos)?;
-        carry_over();
+        set_token(arena, next, pos)?;
+        carry_over(arena);
     }
     if let Some(after) = &after {
-        forward(Part::Once, after, None, true)?;
+        forward(arena, Part::Once, after, None, true)?;
     }
     Ok(tokens)
 }

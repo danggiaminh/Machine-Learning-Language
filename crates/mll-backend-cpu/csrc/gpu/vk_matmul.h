@@ -48,6 +48,13 @@ typedef struct mll_vk_error {
     uint64_t bytes; /* MLL_VK_STAGE_MEMORY: số byte xin */
 } mll_vk_error;
 
+/* mll_vk_info.denorm_preserve_f32: thiết bị khai gì về shaderDenormPreserveFloat32. */
+enum {
+    MLL_VK_DENORM_UNKNOWN = 0, /* không hỏi được */
+    MLL_VK_DENORM_PRESERVE = 1,
+    MLL_VK_DENORM_NOT_DECLARED = 2
+};
+
 typedef struct mll_vk_info {
     uint32_t api_version;
     uint32_t driver_version;
@@ -57,6 +64,8 @@ typedef struct mll_vk_info {
     /* Trần byte của buffer chung: min(maxBufferSize, maxMemoryAllocationSize); UINT64_MAX khi driver
      * không cho biết. */
     uint64_t max_buffer_bytes;
+    /* MLL_VK_DENORM_*: chỉ là lời khai của thiết bị, không tính DAZ của CPU. Chỉ để test đọc. */
+    int32_t denorm_preserve_f32;
 } mll_vk_info;
 
 MLL_API size_t mll_vk_ctx_size(void);
